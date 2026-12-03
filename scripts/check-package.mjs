@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 // Install the actual tarball outside the checkout so missing exports or types
 // cannot be hidden by source files or the SDK's development dependencies.
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const outputDirectory = process.argv[2];
+assert(process.argv.length <= 3, 'Expected at most one output directory argument');
 const scratch = mkdtempSync(join(tmpdir(), 'authrail-node-package-'));
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 try {
@@ -37,6 +39,11 @@ for (const value of exported) {
   execFileSync(process.execPath, ['consumer.js'], { cwd: scratch, stdio: 'inherit' });
   const installed = JSON.parse(readFileSync(join(scratch, 'node_modules/@authrail/sdk-node/package.json'), 'utf8'));
   assert.equal(installed.version, JSON.parse(readFileSync(join(repository, 'package.json'), 'utf8')).version);
+  if (outputDirectory) {
+    const destination = resolve(repository, outputDirectory);
+    mkdirSync(destination, { recursive: true });
+    copyFileSync(tarball, join(destination, packed[0].filename));
+  }
   console.log('Packed SDK installs, exposes its public API, and compiles consumer types.');
 } finally {
   rmSync(scratch, { recursive: true, force: true });

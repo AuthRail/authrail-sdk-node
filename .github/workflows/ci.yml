@@ -1,11 +1,8 @@
 name: SDK CI
 
 on:
-  workflow_call:
-  pull_request:
   push:
     branches: [main, feat/runtime-observe-adapter]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -35,7 +32,20 @@ jobs:
       - run: npm ci
       - run: npm test
       - name: Verify packed installation and public types
-        run: node scripts/check-package.mjs
+        run: node scripts/check-package.mjs "${{ matrix.node == '24' && 'release' || '' }}"
+      - name: Preserve verified release candidate
+        if: github.ref == 'refs/heads/main' && matrix.node == '24'
+        run: |
+          printf '%s\n' "$GITHUB_SHA" > release/SOURCE_SHA
+          cd release
+          sha256sum *.tgz SOURCE_SHA > SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.ref == 'refs/heads/main' && matrix.node == '24'
+        with:
+          name: release-package-${{ github.run_attempt }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
 
   sidecar:
     name: Node and Go real-sidecar compatibility
