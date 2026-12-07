@@ -115,6 +115,29 @@ Continue with [Observe your first action](#observe-your-first-action). The
 later sections cover optional discovery and source facts when your action
 needs them.
 
+## Connect without entering IDs (repository source)
+
+The current source adds `await ObserveClient.connect(config)` and
+`await EnforceClient.connect(config)`. Supply the loopback sidecar URL, local
+adapter token and application private key; the factory reads the organisation and
+deployment identity from the sidecar's current verified Rails. It does not use the
+AuthRail deployment token or send the private key anywhere. A missing, expired or
+unavailable configuration fails connection.
+
+```ts
+import { readFileSync } from "node:fs";
+import { ObserveClient } from "@authrail/sdk-node";
+
+const authrail = await ObserveClient.connect({
+  sidecarUrl: "http://127.0.0.1:7078",
+  adapterToken: process.env.AUTHRAIL_ADAPTER_TOKEN!,
+  executorPrivateKey: readFileSync(process.env.AUTHRAIL_EXECUTOR_PRIVATE_KEY_FILE!, "utf8"),
+});
+```
+
+This factory is not in published SDK 0.1.1. Existing explicit-ID constructors remain
+supported for integrations using that release.
+
 ## Observe your first action
 
 Create one client in the protected application. Load the private key from your

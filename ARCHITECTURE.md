@@ -46,6 +46,16 @@ continuations and result checks. Observe never transforms content. Isolation
 requires a separate supported protected boundary and is not supplied by this
 SDK's string handlers.
 
+## Connection identity
+
+Async client factories obtain organisation/deployment IDs from the local sidecar's
+adapter-authenticated `GET /integration-operations` response. The response must
+identify a current unexpired signed configuration; the SDK binds those IDs into
+subsequent application proofs. The URL is restricted to loopback, redirects are
+disabled, and the response and request duration are bounded. The sidecar retains
+its deployment credential; the application retains its private key. Existing
+constructors support explicit IDs without an additional discovery request.
+
 ## Code layout
 
 - `src/index.ts` is the public package entry point.

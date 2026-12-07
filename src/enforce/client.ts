@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { ObserveClient } from '../observe/client.js';
+import { resolveSidecarConfig, type SidecarClientConfig } from '../sidecar-connection.js';
 import type { ObservedCall } from '../observe/protocol.js';
 import { ConfigurationChangedError, encodeInput, freezeContext, goJSON, jsonObject } from '../observe/protocol.js';
 import { processGuard, registeredHandlers } from './guard.js';
@@ -41,6 +42,11 @@ export class EnforceOutcomeUnknownError extends Error {
 
 /** Runs only explicitly allowed calls and withholds results that fail their check. */
 export class EnforceClient {
+  /** Connect using the identity in the sidecar's current verified Rails. */
+  static async connect(config: SidecarClientConfig): Promise<EnforceClient> {
+    return new EnforceClient(await resolveSidecarConfig(config));
+  }
+
   readonly #sidecar: ObserveClient;
   readonly #handlers: Map<string, GuardHandler>;
   readonly #pending = new WeakMap<EnforceBlockedError,

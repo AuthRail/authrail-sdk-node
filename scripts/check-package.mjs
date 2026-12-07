@@ -26,9 +26,9 @@ try {
   writeFileSync(join(scratch, 'consumer.ts'), `
 import { ObserveClient, EnforceClient, discover, lookupCustomerFact,
   newOpenAIDecisionsExtractor } from '@authrail/sdk-node';
-import type { ObserveOperation, ApprovalContinuation, GuardHandler } from '@authrail/sdk-node';
-const exported = [ObserveClient, EnforceClient, discover, lookupCustomerFact, newOpenAIDecisionsExtractor];
-export type PublicContracts = [ObserveOperation, ApprovalContinuation, GuardHandler];
+import type { ObserveOperation, ApprovalContinuation, GuardHandler, SidecarClientConfig } from '@authrail/sdk-node';
+const exported = [ObserveClient, EnforceClient, ObserveClient.connect, EnforceClient.connect, discover, lookupCustomerFact, newOpenAIDecisionsExtractor];
+export type PublicContracts = [ObserveOperation, ApprovalContinuation, GuardHandler, SidecarClientConfig];
 for (const value of exported) {
   if (typeof value !== 'function') throw new Error('Missing public package export');
 }

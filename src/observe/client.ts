@@ -13,6 +13,7 @@ import {
   MAX_EVALUATION_REQUEST_BYTES,
 } from './protocol.js';
 import { readContextual, type ContextualConnection } from './contextual.js';
+import { resolveSidecarConfig, type SidecarClientConfig } from '../sidecar-connection.js';
 import type {
   JSONObject,
   Observation,
@@ -47,6 +48,11 @@ const traceparentPattern = /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/;
 
 /** Sends advisory call and result checks to one loopback sidecar deployment. */
 export class ObserveClient {
+  /** Connect using the identity in the sidecar's current verified Rails. */
+  static async connect(config: SidecarClientConfig): Promise<ObserveClient> {
+    return new ObserveClient(await resolveSidecarConfig(config));
+  }
+
   #endpoint: URL;
   #token: string;
   #organisationId: string;
