@@ -117,3 +117,13 @@ instance. Existing central Action/attempt and evidence owners retain recovery;
 these methods do not supply shared storage between replicas.
 
 Direct customer fact-reader and extraction helpers bound the caller’s wait by the reviewed timeout and discard late values/errors. Cancellation is delivered to the callback, but the application still owns its requests, handles and cleanup. JavaScript that blocks the event loop cannot be forcibly interrupted; isolate blocking callbacks when needed. Automatic Data deadlines remain a separate outer boundary. No callback failure or uncertain value retries a business write.
+
+### Targeted Guard redaction
+
+Version-pinned v2 processors replace detected sensitive spans and preserve
+surrounding text. Selected credential, email and payment-card categories can
+share one exact-target processor. A recognised unterminated private-key block is
+removed through the end of the selected text. Reserved identities cannot be
+replaced by caller handlers. Existing v1 whole-field processors retain their
+original semantics. The sidecar's exact operation/phase plan still owns which
+content may change and what evidence is required.

@@ -1,3 +1,4 @@
+import {targetedRedactors,redactTargeted} from './targeted-redaction.js';
 import { createHash } from 'node:crypto';
 import type { GuardEvidence, GuardHandler, JSONObject } from '../observe/types.js';
 import type { Phase } from '../observe/protocol.js';
@@ -67,6 +68,7 @@ function paymentCardV1(value: string): boolean {
 }
 
 const localBuiltins: GuardHandler[] = [
+  ...targetedRedactors.map(item=>({id:item.handlerId,version:item.handlerVersion,kind:'sanitize' as const,process:(text:string)=>redactTargeted(text,item)})),
   { id: 'authrail_redact_email_v1', version: '9773bce1f804773de4e773f4fedbc3f8a15785d26e70e49ad7b600eb631ea49d',
     kind: 'sanitize', process: (value) => emailAddressV1(value) ? '[REDACTED]' : value },
   { id: 'authrail_redact_payment_card_v1', version: '01c828b26465d66ad89cb6a350c82d9afa1d8673ee8e167acfc33bde27c1535b',
