@@ -1,5 +1,5 @@
 import { createHash, createPublicKey, sign, type KeyObject } from 'node:crypto';
-import { ConfigurationChangedError, boundedJSON, encodeAttribution, encodeInput, fields, goJSON, jsonObject, type ObservedCall, type Phase, type ExpectedBundle } from './protocol.js';
+import { MAX_EVALUATION_REQUEST_BYTES, ConfigurationChangedError, boundedJSON, encodeAttribution, encodeInput, fields, goJSON, jsonObject, type ObservedCall, type Phase, type ExpectedBundle } from './protocol.js';
 
 export type ContextualFinding = { payload: string; keyId: string; algorithm: 'ECDSA_SHA_256'; signature: string };
 export type ContextualConnection = { sidecarUrl: string; adapterToken: string;
@@ -16,13 +16,58 @@ export async function readContextual(connection: ContextualConnection, call: Obs
   planURL.searchParams.set('phase', phase);
   const headers = { Authorization: `Bearer ${connection.adapterToken}`,
     ...(call.traceparent ? { traceparent: call.traceparent } : {}) };
-  const response = await connection.fetch(planURL, { method: 'GET', redirect: 'manual', headers,
-    signal: AbortSignal.timeout(4000) });
-  // An older runtime has no contextual endpoint; its evaluator cannot satisfy contextual conditions.
+  // Authenticate the exact deterministic evaluation before selecting any AI material.
+  const issued = Math.floor(Date.now() / 1000);
+  const inputDigest = createHash('sha256').update(encodeInput(call, phase, result)).digest('hex');
+  const reviewDigest = call.reviewSummary && phase === 'tool_call'
+    ? createHash('sha256').update(JSON.stringify({ title: call.reviewSummary.title,
+      fields: call.reviewSummary.fields.map(({ label, value }) => ({ label, value })) })).digest('hex')
+    : undefined;
+  const proofStatement = fields([
+    ['type', goJSON('authrail.observe.executor.v1')],
+    ['organisationId', goJSON(connection.organisationId)],
+    ['deploymentId', goJSON(connection.deploymentId)],
+    ['requestId', goJSON(call.requestId)], ['actionKey', goJSON(call.actionKey)],
+    ['operationVersionId', goJSON(call.operationVersionId)], ['phase', goJSON(phase)],
+    ['inputSha256', goJSON(inputDigest)], ['attribution', encodeAttribution(call)],
+    ...(reviewDigest ? [['reviewSummarySha256', goJSON(reviewDigest)] as [string, string]] : []),
+    ['issuedAt', goJSON(issued)], ['expiresAt', goJSON(issued + 30)],
+  ]);
+  const preflight = {
+    formatVersion: 1, ...(expectedBundle ? { expectedBundle } : {}),
+    requestId: call.requestId, operationVersionId: call.operationVersionId, phase,
+    arguments: call.arguments, ...(phase === 'tool_result' ? { result } : {}),
+    ...(call.factResolutions?.length ? { factResolutions: call.factResolutions } : {}),
+    ...(call.trajectory ? { trajectory: call.trajectory } : {}),
+    ...(call.guardEvidence?.length ? { guardEvidence: call.guardEvidence } : {}),
+    attribution: { principalId: call.principalId, sessionId: call.sessionId,
+      resourceId: call.resourceId ?? null, principalSource: call.principalSource,
+      resourceSource: call.resourceSource },
+    ...(reviewDigest ? { reviewSummary: call.reviewSummary } : {}),
+    identityProof: { issuedAt: issued, expiresAt: issued + 30,
+      signature: sign(null, Buffer.from(proofStatement), connection.executorPrivateKey).toString('base64url') },
+  };
+  const encodedPreflight = JSON.stringify(preflight);
+  if (Buffer.byteLength(encodedPreflight) > MAX_EVALUATION_REQUEST_BYTES)
+    throw new Error('Evaluation request exceeds its size limit');
+  let response = await connection.fetch(new URL('/contextual-requirements', connection.sidecarUrl), {
+    method: 'POST', redirect: 'manual', body: encodedPreflight,
+    headers: { ...headers, 'Content-Type': 'application/json', 'Idempotency-Key': call.actionKey },
+    signal: AbortSignal.timeout(4000),
+  });
+  // Older published typed-assessment contracts retain their v1 reader.
+  if (response.status === 404 || response.status === 405)
+    response = await connection.fetch(planURL, { method: 'GET', redirect: 'manual', headers,
+      signal: AbortSignal.timeout(4000) });
   if (response.status === 404) return [];
+  if (response.status === 409) {
+    const conflict = await boundedJSON(response);
+    if (jsonObject(conflict) && conflict.code === 'configuration_changed')
+      throw new ConfigurationChangedError();
+  }
   if (response.status !== 200) throw new Error('Contextual requirements are unavailable');
   const plan = await boundedJSON(response);
-  if (!jsonObject(plan) || plan.formatVersion !== 1 || plan.operationVersionId !== call.operationVersionId ||
+  if (!jsonObject(plan) || (plan.formatVersion !== 1 && plan.formatVersion !== 2) || plan.operationVersionId !== call.operationVersionId ||
     plan.phase !== phase || !Array.isArray(plan.requirements) || plan.requirements.length > 8) {
     throw new Error('Contextual requirements are invalid');
   }
@@ -41,11 +86,13 @@ export async function readContextual(connection: ContextualConnection, call: Obs
   const seen = new Set<string>();
   for (const requirement of plan.requirements) {
     if (!jsonObject(requirement) || typeof requirement.railVersionId !== 'string' ||
-      !uuid.test(requirement.railVersionId) || !jsonObject(requirement.assessment)) {
+      !uuid.test(requirement.railVersionId)) {
       throw new Error('Contextual requirement is invalid');
     }
-    const assessment = requirement.assessment;
-    if (typeof assessment.id !== 'string' || !name.test(assessment.id) ||
+    const fallback = plan.formatVersion===2 && !Object.hasOwn(requirement,'assessment');
+    const assessment = fallback ? {id:'',phase:requirement.phase,fields:requirement.fields} : requirement.assessment;
+    if(!jsonObject(assessment))throw new Error('Contextual requirement is invalid');
+    if (typeof assessment.id !== 'string' || (!fallback && !name.test(assessment.id)) || (fallback && assessment.phase!==phase) ||
       !['tool_call', 'tool_result'].includes(String(assessment.phase)) ||
       !Array.isArray(assessment.fields) || assessment.fields.length < 1 || assessment.fields.length > 4) {
       throw new Error('Contextual assessment is invalid');
@@ -74,17 +121,17 @@ export async function readContextual(connection: ContextualConnection, call: Obs
     const materialSha256 = createHash('sha256').update(materialBytes).digest('hex');
     const issuedAt = Math.floor(Date.now() / 1000), expiresAt = issuedAt + 30;
     const statement = fields([
-      ['type', goJSON('authrail.contextual.request.v1')], ['organisationId', goJSON(connection.organisationId)],
+      ['type', goJSON(fallback ? 'authrail.contextual.request.v2':'authrail.contextual.request.v1')], ['organisationId', goJSON(connection.organisationId)],
       ['deploymentId', goJSON(connection.deploymentId)], ['bundleId', goJSON(plan.bundleId)],
-      ['railVersionId', goJSON(requirement.railVersionId)], ['assessmentId', goJSON(assessment.id)],
+      ['railVersionId', goJSON(requirement.railVersionId)], ...(!fallback ? [['assessmentId',goJSON(assessment.id)] as [string,string]]:[]),
       ['operationVersionId', goJSON(call.operationVersionId)], ['requestId', goJSON(call.requestId)],
       ['phase', goJSON(phase)], ['inputSha256', goJSON(inputSha256)],
       ['attributionSha256', goJSON(attributionSha256)],
       ['materialSha256', goJSON(materialSha256)], ['keySha256', goJSON(keySha256)],
       ['issuedAt', goJSON(issuedAt)], ['expiresAt', goJSON(expiresAt)],
     ]);
-    const body = { formatVersion: 1, bundleId: plan.bundleId, railVersionId: requirement.railVersionId,
-      assessmentId: assessment.id, operationVersionId: call.operationVersionId, requestId: call.requestId,
+    const body = { formatVersion: fallback ? 2:1, bundleId: plan.bundleId, railVersionId: requirement.railVersionId,
+      ...(!fallback ? {assessmentId:assessment.id}:{}), operationVersionId: call.operationVersionId, requestId: call.requestId,
       phase, inputSha256, attributionSha256, material: materialBytes.toString('base64url'), keySha256,
       proof: { issuedAt, expiresAt, signature: sign(null, Buffer.from(statement), connection.executorPrivateKey).toString('base64url') } };
     try {

@@ -83,7 +83,7 @@ function harness(options: { wrongResource?: boolean; wrongAccount?: boolean; mis
       assert.equal(new Headers(init?.headers).get('Authorization'), `Bearer ${adapterToken}`);
       if (url.pathname === '/contextual-requirements') {
         if(!options.contextual)return new Response(null, { status: 404 });
-        const phase=url.searchParams.get('phase')==='tool_result'?'tool_result':'tool_call';
+        const phase=(init?.method==='POST'?JSON.parse(String(init.body)).phase:url.searchParams.get('phase'))==='tool_result'?'tool_result':'tool_call';
         contextualPlans[phase]++;
         return Response.json({formatVersion:1,operationVersionId,phase,bundleId,sequence:options.rebindDrift&&contextualPlans[phase]>1?2:1,coverage:'evaluated',requirements:[{railVersionId:sourceVersionId,assessment:{id:'invoice_review',phase,fields:[{root:'arguments',path:['invoiceId']}]}}]});
       }

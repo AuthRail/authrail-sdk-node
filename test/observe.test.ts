@@ -102,7 +102,7 @@ function operation(): ObserveOperation {
 function legacySidecar(fetchImpl: typeof fetch): typeof fetch {
   return async (url, init) => {
     if (new URL(String(url)).pathname === '/contextual-requirements') {
-      assert.equal(init?.method, 'GET');
+      assert.ok(init?.method === 'GET' || init?.method === 'POST');
       assert.equal(new Headers(init?.headers).get('Authorization'), `Bearer ${adapterToken}`);
       return new Response(null, { status: 404 });
     }
@@ -686,11 +686,14 @@ test('Observe signs both phases without delaying the protected function', async 
   const callGate = new Promise<void>((resolve) => {
     releaseCall = resolve;
   });
+  let markCallStarted:()=>void=()=>{};
+  const callStarted=new Promise<void>(resolve=>{markCallStarted=resolve;});
   const phases: string[] = [];
   const requests: RequestBody[] = [];
   const adapter = client(async (_url, init) => {
     const body = requestBody(init);
     phases.push(body.phase);
+    if(body.phase==='tool_call')markCallStarted();
     requests.push(body);
     assert.equal(new Headers(init?.headers).get('Idempotency-Key'), 'invoice-123');
     assert.equal(init?.redirect, 'manual');
@@ -728,6 +731,7 @@ test('Observe signs both phases without delaying the protected function', async 
   });
   assert.deepEqual(await observed.result, { status: 'paid' });
   assert.equal(executions, 1);
+  await callStarted;
   assert.deepEqual(phases, ['tool_call']);
   releaseCall();
   const checks = await observed.observation;
@@ -892,7 +896,7 @@ test('invalid sidecar response is a coverage gap, not a tool denial', async () =
 test('real loopback HTTP sends authenticated, signed call and result requests', async () => {
   const requests: RequestBody[] = [];
   const server = createServer(async (request, response) => {
-    if (request.url?.startsWith('/contextual-requirements?')) {
+    if (request.url?.startsWith('/contextual-requirements')) {
       response.writeHead(404); response.end(); return;
     }
     const chunks: Buffer[] = [];

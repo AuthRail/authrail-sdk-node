@@ -22,7 +22,7 @@ function connection(fetcher: typeof globalThis.fetch): ContextualConnection {
 test('hosted contextual request signs only reviewed material and exact caller context', async () => {
   let posts = 0;
   await readContextual(connection(async (url, options) => {
-    if (options?.method === 'GET') return Response.json(plan);
+    if (new URL(String(url)).pathname === '/contextual-requirements') return Response.json(plan);
     posts++;
     assert.equal(new URL(String(url)).pathname, '/contextual-readings');
     const body = JSON.parse(String(options?.body));
@@ -52,8 +52,8 @@ test('disabled, missing and unprocessed contextual material is never sent', asyn
     { ...plan, disclosureProcessing: true, disclosureRequirements: [disclosure] },
   ]) {
     let posts = 0;
-    const findings = await readContextual(connection(async (_url, options) => {
-      if (options?.method === 'GET') return Response.json(selected);
+    const findings = await readContextual(connection(async (url, options) => {
+      if (new URL(String(url)).pathname === '/contextual-requirements') return Response.json(selected);
       posts++; throw new Error('unexpected disclosure');
     }), call, 'tool_call', undefined);
     assert.equal(posts, 0); assert.deepEqual(findings, []);
@@ -67,11 +67,37 @@ test('a result-time interpretation of request fields requires their original pro
     outputSha256: createHash('sha256').update(goJSON(call.arguments.diff)).digest('hex') };
   for (const item of [proof, { ...proof, bundleId: '00000000-0000-4000-8000-000000000002' }, null]) {
     let posts = 0;
-    await readContextual(connection(async (_url, options) => {
-      if (options?.method === 'GET') return Response.json({ ...plan, phase: 'tool_result',
+    await readContextual(connection(async (url, options) => {
+      if (new URL(String(url)).pathname === '/contextual-requirements') return Response.json({ ...plan, phase: 'tool_result',
         disclosureProcessing: true, disclosureRequirements: [processing] });
       posts++; return new Response(null, { status: 503 });
     }), { ...call, guardEvidence: item ? [item] : [] }, 'tool_result', {});
     assert.equal(posts, item === proof ? 1 : 0);
+  }
+});
+
+test('v2 signed preflight gates fallback and no assessment identity reaches the reader', async () => {
+  for(const eligible of [false,true]) {
+    let readings=0,preflights=0;
+    const findings=await readContextual(connection(async(url,init)=>{
+      const path=new URL(String(url)).pathname;
+      assert.equal(init?.method,'POST');
+      if(path==='/contextual-requirements'){
+        preflights++;
+        const evaluation=JSON.parse(String(init?.body));
+        assert.equal(evaluation.phase,'tool_call');assert.equal(evaluation.requestId,call.requestId);
+        assert.equal(new Headers(init?.headers).get('Idempotency-Key'),call.actionKey);
+        assert.equal(evaluation.contextualFindings,undefined);
+        assert.ok(evaluation.identityProof.signature);
+        return Response.json({...plan,formatVersion:2,requirements:eligible?[{railVersionId:id,phase:'tool_call',fields:[{root:'arguments',path:['diff']}]}]:[]});
+      }
+      assert.equal(path,'/contextual-readings');readings++;
+      const reading=JSON.parse(String(init?.body));assert.equal(reading.formatVersion,2);assert.equal(Object.hasOwn(reading,'assessmentId'),false);
+      const material=Buffer.from(reading.material,'base64url');assert.deepEqual(JSON.parse(material.toString()),[call.arguments.diff]);
+      const statement=fields([['type',goJSON('authrail.contextual.request.v2')],['organisationId',goJSON(id)],['deploymentId',goJSON(id)],['bundleId',goJSON(id)],['railVersionId',goJSON(id)],['operationVersionId',goJSON(id)],['requestId',goJSON(id)],['phase',goJSON('tool_call')],['inputSha256',goJSON(reading.inputSha256)],['attributionSha256',goJSON(reading.attributionSha256)],['materialSha256',goJSON(createHash('sha256').update(material).digest('hex'))],['keySha256',goJSON(reading.keySha256)],['issuedAt',goJSON(reading.proof.issuedAt)],['expiresAt',goJSON(reading.proof.expiresAt)]]);
+      assert.equal(verify(null,Buffer.from(statement),keys.publicKey,Buffer.from(reading.proof.signature,'base64url')),true);
+      return Response.json({payload:'opaque',keyId:'key',algorithm:'ECDSA_SHA_256',signature:'signature'});
+    }),call,'tool_call',undefined);
+    assert.equal(preflights,1);assert.equal(readings,eligible?1:0);assert.equal(findings.length,eligible?1:0);
   }
 });
