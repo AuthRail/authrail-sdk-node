@@ -58,6 +58,10 @@ export class EnforceClient {
     this.#handlers = registeredHandlers(config.guardHandlers);
   }
 
+  get models() {
+    return this.#sidecar.models;
+  }
+
   admitTrajectorySession(principalId: string, sessionId: string): Promise<TrajectorySession> {
     return this.#sidecar.admitTrajectorySession(principalId, sessionId);
   }
@@ -74,7 +78,6 @@ export class EnforceClient {
     execute: (checkedArguments: JSONObject, context: ExecutionContext) => Result | Promise<Result>,
     options?: ExecutionOptions,
   ): Promise<{ result: Result; callDecision: ObserveDecision; resultDecision: ObserveDecision }> {
-    const checkpoint = options?.executionCheckpoint;
     if (typeof execute !== 'function') throw new Error('Protected tool function is required');
     let call;
     try { call = this.#sidecar.prepare(operation, argumentsValue); }
@@ -96,7 +99,7 @@ export class EnforceClient {
       throw blocked;
     }
 
-    const { result, resultDecision } = await this.#execute(call, execute, callDecision, null, checkpoint, originalArguments);
+    const { result, resultDecision } = await this.#execute(call, execute, callDecision, null, options, originalArguments);
     return { result, callDecision, resultDecision };
   }
 
@@ -105,7 +108,6 @@ export class EnforceClient {
     blocked: EnforceBlockedError,
     options?: ExecutionOptions,
   ): Promise<{ result: JSONObject; permitId: string; resultDecision: ObserveDecision }> {
-    const checkpoint = options?.executionCheckpoint;
     const pending = this.#pending.get(blocked);
     if (!pending) {
       throw new EnforceBlockedError('tool_call', false, blocked.decision);
@@ -118,7 +120,7 @@ export class EnforceClient {
       throw new EnforceBlockedError('tool_call', false, pending.decision);
     }
     const { result, resultDecision } = await this.#execute(
-      pending.call, pending.execute, pending.decision, permit.permitId, checkpoint, pending.originalArguments);
+      pending.call, pending.execute, pending.decision, permit.permitId, options, pending.originalArguments);
     return { result, permitId: permit.permitId, resultDecision };
   }
 
@@ -128,7 +130,6 @@ export class EnforceClient {
     execute: (checkedArguments: JSONObject, context: ExecutionContext) => Result | Promise<Result>,
     options?: ExecutionOptions,
   ): Promise<{ result: Result; permitId: string; resultDecision: ObserveDecision }> {
-    const checkpoint = options?.executionCheckpoint;
     if (typeof execute !== 'function' || !continuation ||
       !continuation.call || !continuation.decision) {
       throw new EnforceBlockedError('tool_call', false, null);
@@ -140,7 +141,7 @@ export class EnforceClient {
     if (Date.parse(permit.expiresAt) <= Date.now()) {
       throw new EnforceBlockedError('tool_call', false, decision);
     }
-    const { result, resultDecision } = await this.#execute(call, execute, decision, permit.permitId, checkpoint, continuation.originalArguments);
+    const { result, resultDecision } = await this.#execute(call, execute, decision, permit.permitId, options, continuation.originalArguments);
     return { result, permitId: permit.permitId, resultDecision };
   }
 
@@ -150,7 +151,6 @@ export class EnforceClient {
     execute: (checkedArguments: JSONObject, context: ExecutionContext) => Result | Promise<Result>,
     options?: ExecutionOptions,
   ): Promise<{ result: Result; permitId: string; resultDecision: ObserveDecision }> {
-    const checkpoint = options?.executionCheckpoint;
     if (typeof execute !== 'function' || !continuation ||
       !continuation.call || !continuation.decision) {
       throw new EnforceBlockedError('tool_call', false, null);
@@ -162,7 +162,7 @@ export class EnforceClient {
     if (Date.parse(permit.expiresAt) <= Date.now()) {
       throw new EnforceBlockedError('tool_call', false, decision);
     }
-    const { result, resultDecision } = await this.#execute(call, execute, decision, permit.permitId, checkpoint, continuation.originalArguments);
+    const { result, resultDecision } = await this.#execute(call, execute, decision, permit.permitId, options, continuation.originalArguments);
     return { result, permitId: permit.permitId, resultDecision };
   }
 
@@ -186,7 +186,7 @@ export class EnforceClient {
     if (!permitted(decision)) throw new EnforceBlockedError('tool_call', false, decision, undefined,
       decision.outcome === 'approval_required' && decision.recordingStatus === 'retained' && decision.reportReplayed === false
         ? { call, decision, originalArguments } : undefined);
-    const { result, resultDecision } = await this.#execute(call, execute, decision, null, options?.executionCheckpoint, originalArguments);
+    const { result, resultDecision } = await this.#execute(call, execute, decision, null, options, originalArguments);
     return { result, callDecision: decision, resultDecision };
   }
 
@@ -204,7 +204,12 @@ export class EnforceClient {
     }
   }
 
-  /** Resolves an uncertain attempt only after the executor has checked the provider by idempotency key. */
+  /** Reads the receipt retained for the original signed attempt. */
+  async executionStatus(context: ExecutionContext) {
+    return this.#sidecar.executionStatus(context);
+  }
+
+  /** Resolves an uncertain attempt after checking the original provider idempotency key. */
   async reconcile(input: { actionId: string; attemptId: string; permitId: string | null;
     inputSha256: string; providerIdempotencyKey: string;
     providerReference: string; outcome: 'succeeded' | 'failed'; traceparent?: string }) {
@@ -218,14 +223,17 @@ export class EnforceClient {
 
   async #execute<Result extends JSONObject>(call: ObservedCall,
     execute: (checkedArguments: JSONObject, context: ExecutionContext) => Result | Promise<Result>,
-    decision: ObserveDecision, permitId: string | null, checkpoint?: ExecutionCheckpoint, originalArguments?: JSONObject) {
+    decision: ObserveDecision, permitId: string | null, options?: ExecutionOptions, originalArguments?: JSONObject) {
     if (!decision.actionId) throw new EnforceBlockedError('tool_call', false, decision);
     const recovery = { actionId: decision.actionId, attemptId: call.requestId, permitId,
       inputSha256: createHash('sha256').update(encodeInput(call, 'tool_call')).digest('hex'),
       providerIdempotencyKey: `ar-${decision.actionId}`, traceparent: call.traceparent };
     try {
       // Persist a detached identity before a start request can become uncertain.
-      if (checkpoint !== undefined) await checkpoint(Object.freeze({ ...recovery }));
+      if (options?.releasedResultCheckpoint !== undefined && typeof options.releasedResultCheckpoint !== 'function') {
+        throw new Error('Released result checkpoint is invalid');
+      }
+      await options?.executionCheckpoint?.(Object.freeze({ ...recovery }));
     } catch (cause) { throw new EnforceBlockedError('tool_call', false, decision, cause); }
     try {
       const started = await this.#sidecar.reportExecution({ ...recovery,
@@ -284,6 +292,12 @@ export class EnforceClient {
     if (!permittedResult(resultDecision, decision, permitId)) {
       throw new EnforceBlockedError('tool_result', true, resultDecision);
     }
+    try {
+      await options?.releasedResultCheckpoint?.(Object.freeze({ ...recovery }), freezeContext(result));
+    } catch {
+      throw new EnforceBlockedError('tool_result', true, resultDecision,
+        new Error('The released result could not be saved'));
+    }
     return { result, resultDecision };
   }
 }
@@ -297,7 +311,13 @@ export type ExecutionContext = { actionId: string; attemptId: string;
 export type ExecutionCheckpoint = (context: Readonly<ExecutionContext>) => void | Promise<void>;
 
 /** Per-invocation persistence; never changes other requests on the same client. */
-export type ExecutionOptions = { executionCheckpoint?: ExecutionCheckpoint };
+export type ReleasedResultCheckpoint = (
+  context: Readonly<ExecutionContext>, result: JSONObject,
+) => void | Promise<void>;
+export type ExecutionOptions = {
+  executionCheckpoint?: ExecutionCheckpoint;
+  releasedResultCheckpoint?: ReleasedResultCheckpoint;
+};
 /** Explicit current manual context; automatic Data sources are reread during refresh. */
 export type RefreshApprovalOptions = ExecutionOptions & { factResolutions?: FactResolution[]; trajectory?: TrajectorySnapshot };
 

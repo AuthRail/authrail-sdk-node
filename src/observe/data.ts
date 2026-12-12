@@ -15,7 +15,7 @@ export type DataSourceBinding = BaseBinding & (
       fetch?: typeof globalThis.fetch }
   | { kind: 'quickbooks'; providerAccountId: string; accessToken: string | (() => string | Promise<string>); sandbox?: boolean;
       fetch?: typeof globalThis.fetch }
-  | { kind: 'customer_api' | 'database' | 'mcp' | 'sdk'; sourceIdentity: string;
+  | { kind: 'customer_api' | 'database' | 'mcp'; sourceIdentity: string;
       accountBoundary: string; lookup: string; read: CustomerRead });
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const sourceName = /^[A-Za-z][A-Za-z0-9_.:-]{2,159}$/;
@@ -41,7 +41,7 @@ export function registeredDataSources(input: DataSourceBinding[] | undefined): D
       if (!/^[A-Za-z0-9_-]{1,80}$/.test(binding.providerAccountId) ||
         (typeof binding.accessToken !== 'function' && (typeof binding.accessToken !== 'string' || !binding.accessToken.trim() || /[\r\n]/.test(binding.accessToken))) ||
         binding.sandbox !== undefined && typeof binding.sandbox !== 'boolean') invalid();
-    } else if (!['customer_api', 'database', 'mcp', 'sdk'].includes(binding.kind) ||
+    } else if (!['customer_api', 'database', 'mcp'].includes(binding.kind) ||
       !sourceName.test(binding.sourceIdentity) || !account.test(binding.accountBoundary) ||
       !sourceName.test(binding.lookup) || typeof binding.read !== 'function') invalid();
     return Object.freeze({ ...binding });

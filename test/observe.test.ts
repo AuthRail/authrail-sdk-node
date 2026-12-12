@@ -269,9 +269,14 @@ test('Enforce runs only after a retained allow and checks the result before expo
     assert.equal(context.traceparent, traceparent);
     assert.equal(Reflect.set(context, 'actionId', 'changed-by-checkpoint'), false);
     phases.push('checkpoint');
+  }, releasedResultCheckpoint: async (context, result) => {
+    assert.equal(context.actionId, actionId);
+    assert.equal(context.attemptId, callRequestId);
+    assert.deepEqual(result, { status: 'paid' });
+    phases.push('released');
   } });
   assert.equal(effects, 1);
-  assert.deepEqual(phases, ['tool_call', 'checkpoint', 'started', 'succeeded', 'tool_result']);
+  assert.deepEqual(phases, ['tool_call', 'checkpoint', 'started', 'succeeded', 'tool_result', 'released']);
   assert.deepEqual(completed.result, { status: 'paid' });
 });
 

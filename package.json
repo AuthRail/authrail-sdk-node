@@ -5,6 +5,8 @@
   "files": [
     "dist/index.js",
     "dist/index.d.ts",
+    "dist/models.js",
+    "dist/models.d.ts",
     "dist/observe/client.js",
     "dist/observe/client.d.ts",
     "dist/observe/data.js",

@@ -21,7 +21,7 @@ const keys = generateKeyPairSync('ed25519');
 const operation: ObserveOperation = { operationVersionId, actionKey: 'invoice-payment-1',
   principalId: 'employee-1', sessionId: 'workflow-1', resourceId: 'invoice-1',
   principalSource: 'application_session', resourceSource: 'application_lookup' };
-const contract = { formatVersion: 4, kind: 'sdk', sourceIdentity: 'billing-service',
+const contract = { formatVersion: 4, kind: 'customer_api', sourceIdentity: 'billing-service',
   accountBoundary: 'account-1', lookup: 'invoice.read',
   queryField: { root: 'arguments', path: ['invoiceId'] }, factKey: 'balance', resultPath: ['balance'],
   valueType: 'number', maxAgeSeconds: 60, timeoutMs: 1000, failure: 'unavailable' };
@@ -63,7 +63,7 @@ function harness(options: { wrongResource?: boolean; wrongAccount?: boolean; mis
         : { object: 'invoice', id: 'in_1234', status: 'open' }));
     },
   } : {
-    sourceVersionId, kind: 'sdk', sourceIdentity: 'billing-service',
+    sourceVersionId, kind: 'customer_api', sourceIdentity: 'billing-service',
     accountBoundary: options.wrongAccount ? 'another-account' : 'account-1', lookup: 'invoice.read',
     resolveResource: (context) => {
       assert.deepEqual(context, { principalId: 'employee-1', sessionId: 'workflow-1',
@@ -224,7 +224,7 @@ test('completed Data reads snapshot application-owned values before waiting for 
   const secondSource = '00000000-0000-4000-8000-000000000009';
   const shared = { balance: 80 };
   const bindings = registeredDataSources([sourceVersionId, secondSource].map((id): DataSourceBinding => ({
-    sourceVersionId: id, kind: 'sdk', sourceIdentity: 'billing-service', accountBoundary: 'account-1',
+    sourceVersionId: id, kind: 'customer_api', sourceIdentity: 'billing-service', accountBoundary: 'account-1',
     lookup: 'invoice.read', resolveResource: () => 'invoice-1',
     read: async (lookupKey) => {
       if (id === secondSource) {
@@ -287,7 +287,7 @@ test('changed bundle during contextual rebinding never discloses a second readin
 
 test('Data drift is rejected before trusted reads and unmanaged manual facts are retained',async()=>{
   let lookups=0;
-  const binding:DataSourceBinding={sourceVersionId,kind:'sdk',sourceIdentity:'billing-service',accountBoundary:'account-1',lookup:'invoice.read',resolveResource:()=>{lookups++;return 'invoice-1';},read:async()=>{throw new Error('unexpected read');}};
+  const binding:DataSourceBinding={sourceVersionId,kind:'customer_api',sourceIdentity:'billing-service',accountBoundary:'account-1',lookup:'invoice.read',resolveResource:()=>{lookups++;return 'invoice-1';},read:async()=>{throw new Error('unexpected read');}};
   const call:ObservedCall={...operation,requestId:randomUUID(),arguments:{invoiceId:'invoice-1'}};
   const response=(sequence:number)=>Response.json({formatVersion:1,operationVersionId,phase:'tool_call',bundleId,sequence,coverage:'evaluated',requirements:[{sourceVersionId,contract}]});
   await assert.rejects(resolveData({sidecarUrl:'http://127.0.0.1:7078',adapterToken,fetch:async()=>response(2)},[binding],call,'tool_call',true,{bundleId,sequence:1}),/configuration changed/i);
@@ -304,7 +304,7 @@ test('manual-only or no-current Data requirements never trigger a near-final aut
     let plans=0,readings=0,lookups=0;
     const manual:FactResolution={sourceVersionId,lookup:'invoice.read',lookupKey:'invoice-1',sourceIdentity:'billing-service',accountBoundary:'account-1',authenticatedExecutor:true,status:'ok',observedAt:new Date().toISOString(),value:{balance:40}};
     const sdk=new ObserveClient({sidecarUrl:'http://127.0.0.1:7078',adapterToken,organisationId,deploymentId,executorPrivateKey:keys.privateKey,
-      ...(configured?{dataSources:[{sourceVersionId,kind:'sdk' as const,sourceIdentity:'billing-service',accountBoundary:'account-1',lookup:'invoice.read',resolveResource:()=>{lookups++;return 'invoice-1';},read:async()=>{throw new Error('unexpected read');}}]}:{}),
+      ...(configured?{dataSources:[{sourceVersionId,kind:'customer_api' as const,sourceIdentity:'billing-service',accountBoundary:'account-1',lookup:'invoice.read',resolveResource:()=>{lookups++;return 'invoice-1';},read:async()=>{throw new Error('unexpected read');}}]}:{}),
       fetch:async(url,init)=>{const path=new URL(String(url)).pathname;
         if(path==='/data-requirements'){plans++;return Response.json({formatVersion:1,operationVersionId,phase:'tool_call',bundleId,sequence:1,coverage:'evaluated',requirements:[]});}
         if(path==='/contextual-requirements')return Response.json({formatVersion:1,operationVersionId,phase:'tool_call',bundleId,sequence:1,coverage:'evaluated',requirements:[{railVersionId:sourceVersionId,assessment:{id:'invoice_review',phase:'tool_call',fields:[{root:'arguments',path:['invoiceId']}]}}]});

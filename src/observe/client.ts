@@ -1,3 +1,4 @@
+import { ModelsClient } from '../models.js';
 import { registeredDataSources, resolveData, type DataSourceBinding } from './data.js';
 import { createHash, createPrivateKey, createPublicKey, KeyObject, randomUUID, sign } from 'node:crypto';
 import type { ObservedCall, Phase, ExpectedBundle } from './protocol.js';
@@ -48,6 +49,8 @@ const traceparentPattern = /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/;
 
 /** Sends advisory call and result checks to one loopback sidecar deployment. */
 export class ObserveClient {
+  readonly models: ModelsClient;
+
   /** Connect using the identity in the sidecar's current verified Rails. */
   static async connect(config: SidecarClientConfig): Promise<ObserveClient> {
     return new ObserveClient(await resolveSidecarConfig(config));
@@ -94,6 +97,7 @@ export class ObserveClient {
     this.#deploymentId = config.deploymentId;
     this.#privateKey = privateKey;
     this.#fetch = config.fetch ?? fetch;
+    this.models = new ModelsClient(this.#endpoint, this.#token, this.#fetch);
     this.#contextual = { sidecarUrl: url.origin, adapterToken: this.#token,
       organisationId: this.#organisationId, deploymentId: this.#deploymentId,
       executorPrivateKey: privateKey, fetch: this.#fetch };
@@ -507,18 +511,35 @@ export class ObserveClient {
     return value as ObservedExecutionRecording;
   }
 
+  async executionStatus(input: ExecutionIdentity): Promise<ExecutionStatus> {
+    const result = await this.#submitExecution({ ...input, event: 'status', providerReference: null });
+    if (!jsonObject(result) || result.actionId !== input.actionId || result.attemptId !== input.attemptId ||
+      typeof result.actionState !== 'string' || typeof result.isCurrentAttempt !== 'boolean' ||
+      typeof result.lastReceipt !== 'string' || typeof result.recordedAt !== 'string') {
+      throw new Error('Execution status response is invalid');
+    }
+    return result as ExecutionStatus;
+  }
+
   /** Signs one executor assertion; only the protected application can know the provider outcome. */
-  async reportExecution(input: { actionId: string; attemptId: string;
-    permitId: string | null; event: 'started' | 'succeeded' | 'failed' | 'unknown' |
-      'reconciled_succeeded' | 'reconciled_failed'; inputSha256: string;
-    providerIdempotencyKey: string; providerReference: string | null;
-    traceparent?: string }): Promise<{
-      receiptId: string; state: string; replayed: boolean }> {
+  async reportExecution(input: ExecutionIdentity & {
+    event: 'started' | 'succeeded' | 'failed' | 'unknown' | 'reconciled_succeeded' | 'reconciled_failed';
+    providerReference: string | null;
+  }): Promise<{ receiptId: string; state: string; replayed: boolean }> {
+    const result = await this.#submitExecution(input);
+    if (!jsonObject(result) || typeof result.receiptId !== 'string' || !uuid.test(result.receiptId) ||
+      typeof result.state !== 'string' || typeof result.replayed !== 'boolean') {
+      throw new Error('Execution receipt response is invalid');
+    }
+    return { receiptId: result.receiptId, state: result.state, replayed: result.replayed };
+  }
+
+  async #submitExecution(input: ExecutionIdentity & { event: string; providerReference: string | null }) {
     if (!uuid.test(input.actionId) || !uuid.test(input.attemptId) || (input.permitId !== null && !uuid.test(input.permitId)) ||
       !/^[0-9a-f]{64}$/.test(input.inputSha256) || !reference.test(input.providerIdempotencyKey) ||
-      !['started','succeeded','failed','unknown','reconciled_succeeded','reconciled_failed'].includes(input.event) ||
+      !['started','succeeded','failed','unknown','reconciled_succeeded','reconciled_failed','status'].includes(input.event) ||
       (input.providerReference !== null && !validProviderReference(input.providerReference)) ||
-      (input.event === 'started' && input.providerReference !== null) || (input.event.startsWith('reconciled_') && input.providerReference === null)) throw new Error('Execution evidence is invalid');
+      ((input.event === 'started' || input.event === 'status') && input.providerReference !== null) || (input.event.startsWith('reconciled_') && input.providerReference === null)) throw new Error('Execution evidence is invalid');
     const publicKey = createPublicKey(this.#privateKey).export({ format: 'jwk' });
     if (typeof publicKey.x !== 'string') throw new Error('Executor key is invalid');
     const keySha256 = createHash('sha256').update(Buffer.from(publicKey.x, 'base64url')).digest('hex');
@@ -544,7 +565,8 @@ export class ObserveClient {
       /^00-0{32}-/.test(input.traceparent) || /-0{16}-/.test(input.traceparent))) {
       throw new Error('Trace context is invalid');
     }
-    const response = await this.#fetch(new URL('/execution-receipts', this.#endpoint), {
+    const status = input.event === 'status';
+    const response = await this.#fetch(new URL(status ? '/execution-receipts/status' : '/execution-receipts', this.#endpoint), {
       method: 'POST', redirect: 'manual',
       headers: { Authorization: `Bearer ${this.#token}`, 'Content-Type': 'application/json',
         'Idempotency-Key': `${input.actionId}:${input.attemptId}:${input.event}`,
@@ -556,18 +578,29 @@ export class ObserveClient {
         proof: { issuedAt, expiresAt, signature } }),
       signal: AbortSignal.timeout(3000),
     });
-    if (response.status !== 201) throw new Error(`Execution receipt returned HTTP ${response.status}`);
-    const result = await boundedJSON(response);
-    if (!result || typeof result !== 'object' || Array.isArray(result) ||
-      !('receiptId' in result) || typeof result.receiptId !== 'string' ||
-      !uuid.test(result.receiptId) || !('state' in result) ||
-      typeof result.state !== 'string' || !('replayed' in result) ||
-      typeof result.replayed !== 'boolean') {
-      throw new Error('Execution receipt response is invalid');
-    }
-    return result as { receiptId: string; state: string; replayed: boolean };
+    if (response.status !== (status ? 200 : 201))
+      throw new Error(`Execution ${status ? 'status' : 'receipt'} returned HTTP ${response.status}`);
+    return boundedJSON(response);
   }
 }
+
+type ExecutionIdentity = {
+  actionId: string;
+  attemptId: string;
+  permitId: string | null;
+  inputSha256: string;
+  providerIdempotencyKey: string;
+  traceparent?: string;
+};
+
+export type ExecutionStatus = {
+  actionId: string;
+  attemptId: string;
+  actionState: string;
+  isCurrentAttempt: boolean;
+  lastReceipt: string;
+  recordedAt: string;
+};
 
 function validReviewSummary(value: unknown): boolean {
   const safe = (text: unknown, max: number) => typeof text === 'string' &&
