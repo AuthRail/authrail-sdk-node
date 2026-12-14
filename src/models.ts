@@ -1,4 +1,4 @@
-export type ModelOptions = { maxOutputTokens?: number; signal?: AbortSignal };
+export type ModelOptions = { maxOutputTokens?: number; executionId?: string; signal?: AbortSignal };
 export type ModelUsage = {
   id: string; provider: string; model: string;
   inputTokens: number | null; outputTokens: number | null;
@@ -70,7 +70,7 @@ export class ModelsClient {
       redirect: 'error',
       credentials: 'omit',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.#adapterToken}` },
-      body: JSON.stringify({ name, input, maxOutputTokens: options.maxOutputTokens }),
+      body: JSON.stringify({ name, input, maxOutputTokens: options.maxOutputTokens, executionId: options.executionId }),
       signal,
     });
     if (!response.ok) {
