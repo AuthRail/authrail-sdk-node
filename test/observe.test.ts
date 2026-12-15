@@ -4,7 +4,7 @@ import { createHash, generateKeyPairSync, randomUUID, verify } from 'node:crypto
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { EnforceBlockedError, EnforceClient, EnforceOutcomeUnknownError, ObserveClient } from '../src/index.js';
-import type { GuardEvidence, GuardHandler, JSONObject, ObserveOperation } from '../src/index.js';
+import type { ExecutionContext, ExecutionOptions, GuardEvidence, GuardHandler, JSONObject, ObserveOperation } from '../src/index.js';
 import { encodeInput, goJSON } from '../src/observe/protocol.js';
 import type { ObservedCall } from '../src/observe/protocol.js';
 
@@ -28,6 +28,42 @@ const adapterToken = 'abcdefghijklmnopqrstuvwxyz012345';
 const keys = generateKeyPairSync('ed25519');
 const actionId = '00000000-0000-4000-8000-000000000004';
 
+test('bounded arguments and result share a larger evaluation envelope over loopback HTTP', async () => {
+  const padding = { value: 'x'.repeat(64 * 1024 - Buffer.byteLength('{"value":""}')) };
+  let requests = 0;
+  const server = createServer(async (request, response) => {
+    if (new URL(request.url ?? '/', 'http://127.0.0.1').pathname === '/contextual-requirements') {
+      response.writeHead(404).end();
+      return;
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    const raw = Buffer.concat(chunks);
+    assert.ok(raw.byteLength > 128 * 1024);
+    assert.ok(raw.byteLength <= 512 * 1024);
+    const body = JSON.parse(raw.toString()) as RequestBody & { result: JSONObject };
+    assert.deepEqual(body.arguments, padding);
+    assert.deepEqual(body.result, padding);
+    requests++;
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ requestId: body.requestId, mode: 'observe', enforced: false,
+      coverage: 'uncovered', outcome: 'additional_context_required' }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const sdk = new ObserveClient({ sidecarUrl: `http://127.0.0.1:${address.port}`,
+      adapterToken, organisationId, deploymentId, executorPrivateKey: keys.privateKey });
+    const result = await sdk.evaluate(sdk.prepare(operation(), padding), 'tool_result', 'observe', padding);
+    assert.equal(result.coverage, 'uncovered');
+    assert.equal(requests, 1);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
 function receiptResponse(init: RequestInit | undefined, events?: string[]): Response {
   const body = JSON.parse(String(init?.body)) as { actionId: string; attemptId: string;
     permitId: string | null; event: string; inputSha256: string;
@@ -41,7 +77,7 @@ function receiptResponse(init: RequestInit | undefined, events?: string[]): Resp
     inputSha256: body.inputSha256,
     providerIdempotencyKey: body.providerIdempotencyKey,
     providerReference: body.providerReference, keySha256: body.keySha256,
-    issuedAt: body.proof.issuedAt, expiresAt: body.proof.expiresAt });
+    issuedAt: body.proof.issuedAt, expiresAt: body.proof.expiresAt }).replace(/[<>&\u2028\u2029]/g, character => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
   assert.equal(verify(null, Buffer.from(statement), keys.publicKey,
     Buffer.from(body.proof.signature, 'base64url')), true);
   events?.push(body.event);
@@ -63,6 +99,17 @@ function operation(): ObserveOperation {
   };
 }
 
+function legacySidecar(fetchImpl: typeof fetch): typeof fetch {
+  return async (url, init) => {
+    if (new URL(String(url)).pathname === '/contextual-requirements') {
+      assert.ok(init?.method === 'GET' || init?.method === 'POST');
+      assert.equal(new Headers(init?.headers).get('Authorization'), `Bearer ${adapterToken}`);
+      return new Response(null, { status: 404 });
+    }
+    return fetchImpl(url, init);
+  };
+}
+
 function client(fetchImpl: typeof fetch) {
   return new ObserveClient({
     sidecarUrl: 'http://127.0.0.1:7078',
@@ -70,13 +117,28 @@ function client(fetchImpl: typeof fetch) {
     organisationId,
     deploymentId,
     executorPrivateKey: keys.privateKey,
-    fetch: fetchImpl,
+    fetch: legacySidecar(fetchImpl),
   });
+}
+
+function defaultGuardSidecar(fetchImpl: typeof fetch): typeof fetch {
+  return async (url, init) => {
+    const endpoint = new URL(String(url));
+    if (endpoint.pathname === '/guard-requirements') {
+      const phase = endpoint.searchParams.get('phase') as 'tool_call' | 'tool_result';
+      return new Response(JSON.stringify(guardPlan(phase, [])));
+    }
+    const response = await fetchImpl(url, init);
+    if (endpoint.pathname !== '/evaluate' || !response.ok) return response;
+    const body = await response.json() as Record<string, unknown>;
+    return new Response(JSON.stringify({ bundleId: guardBundleId, sequence: 1, ...body }),
+      { status: response.status, headers: response.headers });
+  };
 }
 
 function enforceClient(fetchImpl: typeof fetch) {
   return new EnforceClient({ sidecarUrl: 'http://127.0.0.1:7078', adapterToken,
-    organisationId, deploymentId, executorPrivateKey: keys.privateKey, fetch: fetchImpl });
+    organisationId, deploymentId, executorPrivateKey: keys.privateKey, fetch: defaultGuardSidecar(legacySidecar(fetchImpl)) });
 }
 
 test('shared decision conformance fixtures gate protected effects', async () => {
@@ -198,10 +260,49 @@ test('Enforce runs only after a retained allow and checks the result before expo
     args.invoiceId = 'local-working-copy';
     execution.actionId = 'local-working-copy';
     return { status: 'paid' };
-  });
+  }, { executionCheckpoint: async (context) => {
+    assert.equal(context.actionId, actionId);
+    assert.equal(context.attemptId, callRequestId);
+    assert.equal(context.permitId, null);
+    assert.equal(context.inputSha256, createHash('sha256').update('{"arguments":{"invoiceId":"invoice_123"}}').digest('hex'));
+    assert.equal(context.providerIdempotencyKey, `ar-${actionId}`);
+    assert.equal(context.traceparent, traceparent);
+    assert.equal(Reflect.set(context, 'actionId', 'changed-by-checkpoint'), false);
+    phases.push('checkpoint');
+  }, releasedResultCheckpoint: async (context, result) => {
+    assert.equal(context.actionId, actionId);
+    assert.equal(context.attemptId, callRequestId);
+    assert.deepEqual(result, { status: 'paid' });
+    phases.push('released');
+  } });
   assert.equal(effects, 1);
-  assert.deepEqual(phases, ['tool_call', 'started', 'succeeded', 'tool_result']);
+  assert.deepEqual(phases, ['tool_call', 'checkpoint', 'started', 'succeeded', 'tool_result', 'released']);
   assert.deepEqual(completed.result, { status: 'paid' });
+});
+
+// A slow retained decision must finish before, and never duplicate, the business callback.
+test('Enforce waits through a transient recording delay before executing once', async () => {
+  let effects = 0;
+  let retained = false;
+  const adapter = enforceClient(async (url, init) => {
+    if (new URL(String(url)).pathname === '/execution-receipts') return receiptResponse(init);
+    const body = requestBody(init);
+    if (body.phase === 'tool_call') {
+      await new Promise<void>((resolve, reject) => {
+        const signal = init?.signal;
+        const abort = () => { clearTimeout(timer); reject(signal?.reason); };
+        const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); resolve(); }, 4500);
+        signal?.addEventListener('abort', abort, { once: true });
+      });
+      assert.equal(effects, 0);
+      retained = true;
+    }
+    return new Response(JSON.stringify({ requestId: body.requestId, mode: 'enforce',
+      enforced: false, coverage: 'evaluated', outcome: 'allow',
+      recordingStatus: 'retained', reportReplayed: false, actionId }), { status: 200 });
+  });
+  await adapter.enforce(operation(), {}, () => { assert.equal(retained, true); effects++; return {}; });
+  assert.equal(effects, 1);
 });
 
 test('Enforce signs the bounded human summary only on the call', async () => {
@@ -305,22 +406,74 @@ test('Enforce preserves an uncertain tool outcome for reconciliation', async () 
   assert.deepEqual(events, ['started', 'unknown']);
 });
 
-test('Enforce does not call the provider when the start receipt is uncertain', async () => {
-  let effects = 0;
+test('Enforce preserves recovery for lost, invalid and replayed starts without calling the provider', async () => {
+  for (const failure of ['lost', 'invalid', 'replayed']) {
+    let effects = 0;
+    let checkpoint: Readonly<ExecutionContext> | undefined;
+    const adapter = enforceClient(async (url, init) => {
+      if (new URL(String(url)).pathname === '/execution-receipts') {
+        assert.ok(checkpoint);
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        assert.equal(body.actionId, checkpoint.actionId);
+        assert.equal(body.attemptId, checkpoint.attemptId);
+        assert.equal(body.inputSha256, checkpoint.inputSha256);
+        assert.equal(body.executionCheckpoint, undefined);
+        if (failure === 'lost') throw new Error('receipt response lost');
+        return new Response(JSON.stringify(failure === 'invalid' ? {} :
+          { receiptId: randomUUID(), state: 'executing', replayed: true }), { status: 201 });
+      }
+      const body = requestBody(init);
+      return new Response(JSON.stringify({ requestId: body.requestId, mode: 'enforce',
+        enforced: false, coverage: 'evaluated', outcome: 'allow',
+        recordingStatus: 'retained', reportReplayed: false, actionId }), { status: 200 });
+    });
+    await assert.rejects(adapter.enforce(operation(), {}, () => {
+      effects++; return { paid: true };
+    }, { executionCheckpoint: async (context) => { checkpoint = context; } }), (error) => {
+      assert.ok(error instanceof EnforceOutcomeUnknownError, failure);
+      assert.deepEqual(error.recovery, checkpoint);
+      assert.equal(error.recovery?.actionId, actionId);
+      assert.equal(error.recovery.providerIdempotencyKey, `ar-${actionId}`);
+      return true;
+    });
+    assert.equal(effects, 0, failure);
+  }
+});
+
+test('request-scoped checkpoint is awaited and failure blocks start without affecting another request', { timeout: 5000 }, async () => {
+  const events: string[] = [];
   const adapter = enforceClient(async (url, init) => {
-    if (new URL(String(url)).pathname === '/execution-receipts') {
-      throw new Error('receipt response lost');
-    }
+    if (new URL(String(url)).pathname === '/execution-receipts') return receiptResponse(init, events);
     const body = requestBody(init);
     return new Response(JSON.stringify({ requestId: body.requestId, mode: 'enforce',
       enforced: false, coverage: 'evaluated', outcome: 'allow',
       recordingStatus: 'retained', reportReplayed: false, actionId }), { status: 200 });
   });
-  await assert.rejects(adapter.enforce(operation(), {}, () => {
-    effects++; return { paid: true };
-  }), (error) => error instanceof EnforceBlockedError &&
-    error.phase === 'tool_call' && !error.effectMayHaveOccurred);
-  assert.equal(effects, 0);
+  let enterCheckpoint: () => void = () => {};
+  const entered = new Promise<void>((resolve) => { enterCheckpoint = resolve; });
+  let releaseCheckpoint: () => void = () => {};
+  const release = new Promise<void>((resolve) => { releaseCheckpoint = resolve; });
+  const unavailable = new Error('durable save unavailable');
+  const options: ExecutionOptions = { executionCheckpoint: async () => {
+    enterCheckpoint();
+    await release;
+    throw unavailable;
+  } };
+  let effects = 0;
+  const pending = adapter.enforce(operation(), {}, () => { effects++; return {}; }, options);
+  const rejected = assert.rejects(pending, (error) => error instanceof EnforceBlockedError &&
+    error.phase === 'tool_call' && !error.effectMayHaveOccurred && error.cause === unavailable);
+  try {
+    await entered;
+    assert.deepEqual(events, []);
+    assert.equal(effects, 0);
+    await adapter.enforce({ ...operation(), actionKey: 'independent-request' }, {}, () => { effects++; return {}; });
+  } finally {
+    releaseCheckpoint();
+    await rejected;
+  }
+  assert.deepEqual(events, ['started', 'succeeded']);
+  assert.equal(effects, 1);
 });
 
 test('reconciliation signs the caller-reported provider outcome without rerunning the function', async () => {
@@ -342,11 +495,17 @@ test('reconciliation signs the caller-reported provider outcome without rerunnin
 test('approval resumes the original call only after a one-use claim', async () => {
   const approvalRequestId = randomUUID();
   const permitId = randomUUID();
+  let checkpoint: Readonly<ExecutionContext> | undefined;
   const requests: string[] = [];
   const adapter = enforceClient(async (url, init) => {
     const path = new URL(String(url)).pathname;
     requests.push(path);
-    if (path === '/execution-receipts') return receiptResponse(init);
+    if (path === '/execution-receipts') {
+      const receipt = JSON.parse(String(init?.body)) as { permitId: string; attemptId: string };
+      assert.equal(checkpoint?.permitId, receipt.permitId);
+      assert.equal(checkpoint?.attemptId, receipt.attemptId);
+      return receiptResponse(init);
+    }
     if (path === '/approval-permits/claim') {
       const claim = JSON.parse(String(init?.body)) as { actionId: string;
         approvalRequestId: string; proof: { signature: string; issuedAt: number;
@@ -380,7 +539,7 @@ test('approval resumes the original call only after a one-use claim', async () =
   }
   assert.ok(blocked);
   assert.equal(effects, 0);
-  const resumed = await adapter.resumeApproval(blocked);
+  const resumed = await adapter.resumeApproval(blocked, { executionCheckpoint: async (context) => { checkpoint = context; } });
   assert.equal(resumed.permitId, permitId);
   assert.equal(effects, 1);
   assert.deepEqual(requests, ['/evaluate', '/approval-permits/claim',
@@ -392,6 +551,7 @@ test('approval resumes the original call only after a one-use claim', async () =
 test('approval continuation accepts a retained result for the same approved Action', async () => {
   const approvalRequestId = randomUUID();
   const permitId = randomUUID();
+  let checkpoint: Readonly<ExecutionContext> | undefined;
   let claims = 0;
   let effects = 0;
   const provider = async (url: RequestInfo | URL, init?: RequestInit) => {
@@ -401,7 +561,12 @@ test('approval continuation accepts a retained result for the same approved Acti
       return new Response(JSON.stringify({ permitId, actionId,
         expiresAt: new Date(Date.now() + 20_000).toISOString() }), { status: 201 });
     }
-    if (path === '/execution-receipts') return receiptResponse(init);
+    if (path === '/execution-receipts') {
+      const receipt = JSON.parse(String(init?.body)) as { permitId: string; attemptId: string };
+      assert.equal(checkpoint?.permitId, receipt.permitId);
+      assert.equal(checkpoint?.attemptId, receipt.attemptId);
+      return receiptResponse(init);
+    }
     const body = requestBody(init);
     return new Response(JSON.stringify({ requestId: body.requestId, mode: 'enforce',
       enforced: false, coverage: 'evaluated',
@@ -423,7 +588,7 @@ test('approval continuation accepts a retained result for the same approved Acti
   const resumed = await enforceClient(provider).resumeApprovalFrom(stored, () => {
     effects++;
     return { paid: true };
-  });
+  }, { executionCheckpoint: async (context) => { checkpoint = context; } });
   assert.equal(resumed.permitId, permitId);
   assert.equal(claims, 1);
   assert.equal(effects, 1);
@@ -456,6 +621,7 @@ test('an uncertain approval claim never runs or retries the protected callback',
 test('lost approval claim response resumes only through an exact existing permit read', async () => {
   const approvalRequestId = randomUUID();
   const permitId = randomUUID();
+  let checkpoint: Readonly<ExecutionContext> | undefined;
   let claims = 0;
   let reads = 0;
   let effects = 0;
@@ -470,7 +636,12 @@ test('lost approval claim response resumes only through an exact existing permit
       return new Response(JSON.stringify({ permitId, actionId,
         expiresAt: new Date(Date.now() + 20_000).toISOString() }), { status: 200 });
     }
-    if (path === '/execution-receipts') return receiptResponse(init);
+    if (path === '/execution-receipts') {
+      const receipt = JSON.parse(String(init?.body)) as { permitId: string; attemptId: string };
+      assert.equal(checkpoint?.permitId, receipt.permitId);
+      assert.equal(checkpoint?.attemptId, receipt.attemptId);
+      return receiptResponse(init);
+    }
     const body = requestBody(init);
     return new Response(JSON.stringify({ requestId: body.requestId, mode: 'enforce',
       enforced: false, coverage: 'evaluated',
@@ -491,7 +662,8 @@ test('lost approval claim response resumes only through an exact existing permit
     () => { effects++; return { paid: true }; }), EnforceBlockedError);
   assert.equal(effects, 0);
   const resumed = await enforceClient(provider).recoverApprovalFrom(continuation,
-    () => { effects++; return { paid: true }; });
+    () => { effects++; return { paid: true }; },
+    { executionCheckpoint: async (context) => { checkpoint = context; } });
   assert.equal(resumed.permitId, permitId);
   assert.equal(claims, 1);
   assert.equal(reads, 1);
@@ -519,11 +691,14 @@ test('Observe signs both phases without delaying the protected function', async 
   const callGate = new Promise<void>((resolve) => {
     releaseCall = resolve;
   });
+  let markCallStarted:()=>void=()=>{};
+  const callStarted=new Promise<void>(resolve=>{markCallStarted=resolve;});
   const phases: string[] = [];
   const requests: RequestBody[] = [];
   const adapter = client(async (_url, init) => {
     const body = requestBody(init);
     phases.push(body.phase);
+    if(body.phase==='tool_call')markCallStarted();
     requests.push(body);
     assert.equal(new Headers(init?.headers).get('Idempotency-Key'), 'invoice-123');
     assert.equal(init?.redirect, 'manual');
@@ -561,6 +736,7 @@ test('Observe signs both phases without delaying the protected function', async 
   });
   assert.deepEqual(await observed.result, { status: 'paid' });
   assert.equal(executions, 1);
+  await callStarted;
   assert.deepEqual(phases, ['tool_call']);
   releaseCall();
   const checks = await observed.observation;
@@ -725,6 +901,9 @@ test('invalid sidecar response is a coverage gap, not a tool denial', async () =
 test('real loopback HTTP sends authenticated, signed call and result requests', async () => {
   const requests: RequestBody[] = [];
   const server = createServer(async (request, response) => {
+    if (request.url?.startsWith('/contextual-requirements')) {
+      response.writeHead(404); response.end(); return;
+    }
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as RequestBody;
@@ -803,7 +982,7 @@ function guardPlan(phase: 'tool_call' | 'tool_result', requirements = [guardRequ
 function processingClient(fetchImpl: typeof fetch, handlers: GuardHandler[]) {
   return new EnforceClient({ sidecarUrl: 'http://127.0.0.1:7078', adapterToken,
     organisationId, deploymentId, executorPrivateKey: keys.privateKey,
-    fetch: fetchImpl, guardHandlers: handlers });
+    fetch: legacySidecar(fetchImpl), guardHandlers: handlers });
 }
 const hashString = (value: string) => createHash('sha256').update(goJSON(value)).digest('hex');
 
@@ -967,4 +1146,163 @@ test('observed execution evidence signs the original attempt and never requests 
   assert.deepEqual(await sdk.reportObservedExecution(call, { event: 'succeeded', providerIdempotencyKey: 'business-effect', providerReference: 'record_123' }), { recordingStatus: 'queued' });
   await assert.rejects(() => sdk.reportObservedExecution(call, { event: 'reconciled_succeeded', providerIdempotencyKey: 'business-effect', providerReference: null }));
   assert.equal(sends, 1);
+});
+
+// Security risk: a normal Enforce client must apply built-ins without customer registration.
+test('Enforce automatically applies built-in redaction before call and result checks', async () => {
+  const raw = `key: ghp_${'a'.repeat(36)}`;
+  const checked: Array<{ phase: string; arguments: JSONObject; result?: JSONObject; guardEvidence: GuardEvidence[] }> = [];
+  const adapter = new EnforceClient({ sidecarUrl: 'http://127.0.0.1:7078', adapterToken,
+    organisationId, deploymentId, executorPrivateKey: keys.privateKey,
+    fetch: legacySidecar(async (url, init) => {
+      const endpoint = new URL(String(url));
+      if (endpoint.pathname === '/guard-requirements') {
+        const phase = endpoint.searchParams.get('phase') as 'tool_call' | 'tool_result';
+        const requirement = { ...guardRequirement(phase), handlerId: 'authrail_redact_credentials_v1',
+          handlerVersion: 'cea4d8ac57cc39a33a9584742b56e412ff889026cb6b69b086bccbe4cc25d833' };
+        return new Response(JSON.stringify(guardPlan(phase, [requirement])));
+      }
+      if (endpoint.pathname === '/execution-receipts') return receiptResponse(init);
+      const body = JSON.parse(String(init?.body)) as typeof checked[number] & { requestId: string };
+      checked.push(body);
+      return new Response(JSON.stringify({ requestId: body.requestId, mode: 'enforce',
+        enforced: false, coverage: 'evaluated', outcome: 'allow', bundleId: guardBundleId,
+        sequence: 1, recordingStatus: 'retained', actionId, reportReplayed: false }));
+    }) });
+  const input = { text: raw };
+  const result = await adapter.enforce(operation(), input, (args) => {
+    assert.deepEqual(args, { text: '[REDACTED]' });
+    return { text: raw };
+  });
+  assert.deepEqual(input, { text: raw });
+  assert.deepEqual(result.result, { text: '[REDACTED]' });
+  assert.deepEqual(checked.map((entry) => entry.phase), ['tool_call', 'tool_result']);
+  assert.equal(checked[0]?.guardEvidence[0]?.outputSha256, hashString('[REDACTED]'));
+  assert.equal(checked[1]?.guardEvidence.length, 2);
+});
+
+// Renewal can happen between preparation and evaluation, including after the effect.
+// Only a typed pre-retention conflict may reprepare; the business callback stays single-use.
+test('configuration renewal retries preparation once from original input and never repeats the effect', async () => {
+  let bundleId = guardBundleId, sequence = 1, effects = 0;
+  const attempts = { tool_call: 0, tool_result: 0 };
+  const sdk = processingClient(async (url, init) => {
+    const path = new URL(String(url));
+    if (path.pathname === '/guard-requirements') {
+      const phase = path.searchParams.get('phase') as 'tool_call' | 'tool_result';
+      return Response.json({ ...guardPlan(phase), bundleId, sequence });
+    }
+    if (path.pathname === '/execution-receipts') return receiptResponse(init);
+    const body = JSON.parse(String(init?.body)) as RequestBody & { expectedBundle: { bundleId: string; sequence: number }; guardEvidence: GuardEvidence[]; result?: JSONObject };
+    assert.deepEqual(body.expectedBundle, { bundleId, sequence });
+    assert.equal(body.arguments.text, 'input!');
+    attempts[body.phase]++;
+    if (attempts[body.phase] === 1) {
+      bundleId = randomUUID(); sequence++;
+      return Response.json({ code: 'configuration_changed' }, { status: 409 });
+    }
+    if (body.phase === 'tool_result') {
+      assert.equal(body.result?.text, 'output!');
+      assert.ok(body.guardEvidence.every(proof => proof.bundleId === bundleId));
+    }
+    return Response.json({ requestId: body.requestId, mode: 'enforce', enforced: false,
+      coverage: 'evaluated', outcome: 'allow', recordingStatus: 'retained', reportReplayed: false,
+      actionId, bundleId, sequence });
+  }, [{ id: 'redact', version: guardVersion, kind: 'sanitize', process: value => value + '!' }]);
+  const result = await sdk.enforce(operation(), { text: 'input' }, argumentsValue => {
+    assert.equal(argumentsValue.text, 'input!'); effects++; return { text: 'output' };
+  });
+  assert.equal(result.result.text, 'output!');
+  assert.deepEqual(attempts, { tool_call: 2, tool_result: 2 });
+  assert.equal(effects, 1);
+});
+
+test('generic conflicts and repeated renewal never authorize another preparation loop', async () => {
+  for (const code of ['unrelated_conflict', 'configuration_changed']) {
+    let checks = 0, effects = 0;
+    const sdk = enforceClient(async () => {
+      checks++; return Response.json({ code }, { status: 409 });
+    });
+    await assert.rejects(sdk.enforce(operation(), { amount: 1 }, () => { effects++; return {}; }), EnforceBlockedError);
+    assert.equal(checks, code === 'configuration_changed' ? 2 : 1);
+    assert.equal(effects, 0);
+  }
+});
+
+test('stale durable approvals refresh the original intent into a new exact review without executing', async () => {
+  let initialRequest = '', refreshRequest = '', effects = 0;
+  const approval = randomUUID();
+  const sdk = enforceClient(async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    const body = JSON.parse(String(init?.body)) as RequestBody & { approvalRequestId: string; actionId: string; inputSha256: string; keySha256: string; proof: { issuedAt: number; expiresAt: number; signature: string } };
+    if (path === '/approval-permits/status') {
+      const statement = JSON.stringify({ type: 'authrail.approval.status.v1', organisationId, deploymentId,
+        approvalRequestId: body.approvalRequestId, actionId: body.actionId, inputSha256: body.inputSha256,
+        keySha256: body.keySha256, issuedAt: body.proof.issuedAt, expiresAt: body.proof.expiresAt });
+      assert.equal(verify(null, Buffer.from(statement), keys.publicKey, Buffer.from(body.proof.signature, 'base64url')), true);
+      return Response.json({ actionId, approvalRequestId: approval, state: 'permit_issued',
+        requiresRefresh: true, expiresAt: new Date(Date.now() - 60_000).toISOString() });
+    }
+    assert.equal(path, '/evaluate');
+    if (!initialRequest) initialRequest = body.requestId; else refreshRequest = body.requestId;
+    assert.deepEqual(body.arguments, { amount: 80 });
+    return Response.json({ requestId: body.requestId, mode: 'enforce', enforced: false,
+      coverage: 'evaluated', outcome: 'approval_required', actionId, approvalRequestId: initialRequest === body.requestId ? approval : randomUUID(), recordingStatus: 'retained', reportReplayed: false });
+  });
+  let waiting: EnforceBlockedError | undefined;
+  try { await sdk.enforce(operation(), { amount: 80 }, () => { effects++; return {}; }); }
+  catch (error) { assert.ok(error instanceof EnforceBlockedError); waiting = error; }
+  assert.ok(waiting?.approvalContinuation);
+  const status = await sdk.approvalStatus(waiting.approvalContinuation);
+  assert.equal(status.state, 'permit_issued'); assert.equal(status.requiresRefresh, true);
+  await assert.rejects(sdk.refreshApprovalFrom(waiting.approvalContinuation, () => { effects++; return {}; }), error => {
+    assert.ok(error instanceof EnforceBlockedError && error.approvalContinuation);
+    assert.equal(error.approvalContinuation.call.actionKey, operation().actionKey);
+    assert.notEqual(error.approvalContinuation.decision.approvalRequestId, approval);
+    return true;
+  });
+  assert.notEqual(refreshRequest, initialRequest); assert.equal(effects, 0);
+});
+
+test('reconciliation signs bounded opaque provider references while rejecting controls and oversized bytes', async () => {
+  let delivered = 0;
+  const sdk = client(async (_url, init) => { delivered++; return receiptResponse(init); });
+  const context = { actionId, attemptId: randomUUID(), permitId: null, inputSha256: 'a'.repeat(64), providerIdempotencyKey: `ar-${actionId}`, event: 'reconciled_succeeded' as const };
+  for (const providerReference of ['projects/acme/jobs/1?x=a&b=<value>', 'é'.repeat(2000)]) {
+    await sdk.reportExecution({ ...context, providerReference });
+  }
+  for (const providerReference of [' bad', 'bad\nref', 'bad\u007fref', 'é'.repeat(2001)]) {
+    await assert.rejects(sdk.reportExecution({ ...context, providerReference }));
+  }
+  assert.equal(delivered, 2);
+});
+
+test('trajectory lifecycle uses exact generations and never migrates legacy sessions implicitly', async () => {
+  const paths: string[] = [];
+  const sidecar = client(async (url, init) => {
+    assert.equal(init?.method, 'POST');
+    assert.equal(init?.redirect, 'manual');
+    assert.ok(init?.signal);
+    const path = new URL(String(url)).pathname;
+    paths.push(path);
+    const body = JSON.parse(String(init?.body));
+    if (path === '/trajectory/sessions') {
+      assert.deepEqual(body, { principalId: 'staff_123', sessionId: 'task_123' });
+      return Response.json({ ...body, generation: 7, nextSequence: 3 });
+    }
+    if (path === '/trajectory/sessions/retire') {
+      assert.deepEqual(body, { principalId: 'staff_123', sessionId: 'task_123', generation: 7 });
+      return new Response(null, { status: 204 });
+    }
+    assert.equal(path, '/trajectory/sessions/migrate-legacy');
+    assert.deepEqual(body, { disableLegacy: true });
+    return Response.json({ legacyDisabled: true, retiredLegacySessions: 2 });
+  });
+  const session = await sidecar.admitTrajectorySession('staff_123', 'task_123');
+  await sidecar.retireTrajectorySession(session);
+  assert.deepEqual(paths, ['/trajectory/sessions', '/trajectory/sessions/retire']);
+  assert.deepEqual(await sidecar.migrateLegacyTrajectorySessions(), { legacyDisabled: true, retiredLegacySessions: 2 });
+  const operationCall = sidecar.prepare({ ...operation(), trajectory: { sessionId: session.sessionId, generation: session.generation, sequence: session.nextSequence, complete: true, priorReadOperationVersionIds: [] } }, { amount: 50 });
+  assert.equal(encodeInput(operationCall, 'tool_call'), '{"arguments":{"amount":50},"trajectory":{"sessionId":"task_123","generation":7,"sequence":3,"complete":true,"priorReadOperationVersionIds":[]}}');
+  assert.throws(() => encodeInput({ ...operationCall, trajectory: { ...operationCall.trajectory!, sequence: 0 } }, 'tool_call'));
 });

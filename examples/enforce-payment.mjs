@@ -12,6 +12,7 @@ const client = new EnforceClient({
   executorPrivateKey: privateKey,
 });
 const providerLedger = new Map();
+let released;
 const checked = await client.enforce({
   operationVersionId: process.env.AUTHRAIL_OPERATION_VERSION_ID,
   actionKey: 'node-slice9-enforce', principalId: 'staff_123',
@@ -22,7 +23,15 @@ const checked = await client.enforce({
   assert.ok(recovery.providerIdempotencyKey.startsWith('ar-'));
   providerLedger.set(recovery.providerIdempotencyKey, { accepted: true });
   return { accepted: true };
+}, {
+  releasedResultCheckpoint(context, result) {
+    released = { context, result };
+  },
 });
+assert.deepEqual(released.result, { accepted: true });
+const status = await client.executionStatus(released.context);
+assert.equal(status.lastReceipt, 'succeeded');
+assert.equal(status.isCurrentAttempt, true);
 assert.deepEqual(checked.result, { accepted: true });
 assert.equal(checked.callDecision.recordingStatus, 'retained');
 assert.equal(checked.resultDecision.recordingStatus, 'retained');

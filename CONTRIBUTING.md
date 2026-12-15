@@ -34,7 +34,8 @@ ships a sidecar or server change.
 
 ## Continuous integration
 
-SDK CI runs on pull requests and pushes to main and the existing feature branch.
+SDK CI runs on pushes to main and the existing feature branch. Pull requests do
+not trigger another run.
 It runs the tests and strict TypeScript checks on Node 20, 22, 24 and 26, then
 installs the npm tarball in an independent consumer and compiles its public types.
 Run that packaging check locally with `node scripts/check-package.mjs`.

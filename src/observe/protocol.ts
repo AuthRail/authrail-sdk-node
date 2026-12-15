@@ -1,6 +1,13 @@
 import type { FactResolution, GuardEvidence, JSONObject, ObserveOperation, TrajectorySnapshot } from './types.js';
 
+export type ExpectedBundle = { bundleId: string; sequence: number };
+/** A preparation selected a different configuration before a decision was retained. */
+export class ConfigurationChangedError extends Error {
+  constructor() { super('Sidecar configuration changed before evaluation'); this.name = 'ConfigurationChangedError'; }
+}
+
 export type Phase = 'tool_call' | 'tool_result';
+export const MAX_EVALUATION_REQUEST_BYTES = 512 * 1024;
 export type ObservedCall = ObserveOperation & { arguments: JSONObject; requestId: string; guardEvidence?: GuardEvidence[] };
 type Field = [string, string];
 
@@ -95,6 +102,10 @@ function encodeFact(value: FactResolution): string {
 
 function encodeTrajectory(value: TrajectorySnapshot): string {
   const entries: Field[] = [['sessionId', goJSON(value.sessionId)]];
+  if ((value.generation === undefined) !== (value.sequence === undefined) ||
+    [value.generation, value.sequence].some((counter) => counter !== undefined && (!Number.isSafeInteger(counter) || counter <= 0))) throw new Error('Trajectory generation and sequence are invalid');
+  optional(entries, 'generation', value.generation);
+  optional(entries, 'sequence', value.sequence);
   if (value.start) entries.push(['start', 'true']);
   entries.push(
     ['complete', goJSON(value.complete)],

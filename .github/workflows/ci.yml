@@ -1,11 +1,8 @@
 name: SDK CI
 
 on:
-  workflow_call:
-  pull_request:
   push:
     branches: [main, feat/runtime-observe-adapter]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -35,7 +32,20 @@ jobs:
       - run: npm ci
       - run: npm test
       - name: Verify packed installation and public types
-        run: node scripts/check-package.mjs
+        run: node scripts/check-package.mjs "${{ matrix.node == '24' && 'release' || '' }}"
+      - name: Preserve verified release candidate
+        if: github.ref == 'refs/heads/main' && matrix.node == '24'
+        run: |
+          printf '%s\n' "$GITHUB_SHA" > release/SOURCE_SHA
+          cd release
+          sha256sum *.tgz SOURCE_SHA > SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.ref == 'refs/heads/main' && matrix.node == '24'
+        with:
+          name: release-package-${{ github.run_attempt }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
 
   sidecar:
     name: Node and Go real-sidecar compatibility
@@ -48,13 +58,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: AuthRail/authrail-sdk-go
-          ref: ae94391959800b1cac85a7046a4d2297dbd2092c
+          ref: 9e0072324a78f113c5817008f933d0e0eaafae4f
           path: authrail-sdk-go
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: AuthRail/authrail-sidecar
-          ref: 1e07b16e7123f524cee73e7b1b32256bc5eb04d5
+          ref: 48f38cb79ae5656b2a2152d71770c79f77cc491a
           path: authrail-sidecar
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
