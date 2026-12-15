@@ -29,10 +29,11 @@ record to establish its effect independently.
 Install the package in the Node.js application that runs the protected function. Keep the application signing key on the server.
 
 ```sh
-npm install @authrail/sdk-node@0.2.0
+npm install @authrail/sdk-node
+npm list @authrail/sdk-node
 ```
 
-Install sidecar 0.3.0 alongside SDK 0.2.0 for deployment discovery and signed checks.
+Match the installed SDK to its sidecar. Use [the 0.1.1 guide](https://github.com/AuthRail/authrail-sdk-node/blob/v0.1.1/README.md) with guided sidecar 0.2.0. SDK 0.2.0 uses sidecar 0.3.0 for deployment discovery and signed checks.
 
 For a local rule check, the SDK sends the function arguments and result to the sidecar over loopback. AuthRail receives a decision record with identifiers and digests. When the application reports an outcome, the sidecar forwards its signed receipt, which can include a provider reference. Review summaries can also disclose fields the application supplies. Enabling Contextual AI or invoking a hosted model sends content for that separate request.
 
