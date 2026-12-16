@@ -1,8 +1,7 @@
 # Releasing
 
 This guide is for maintainers. Public installation instructions are in the README.
-The coordinated documentation refresh targets **0.1.1**; published versions are
-immutable, so never move a released tag or replace an existing package.
+Use the version declared in package.json. Published versions are immutable.
 
 ## Check a candidate
 
@@ -12,7 +11,7 @@ the checked package with its source commit and checksums for 14 days.
 Run the **Release** workflow from that same `main` commit with publishing disabled:
 
 ```sh
-gh workflow run release.yml --ref main -f version=0.1.1 -F publish=false
+gh workflow run release.yml --ref main -f version=0.2.0 -F publish=false
 ```
 
 The workflow requires the latest push CI run for that exact commit to have
@@ -24,11 +23,11 @@ artifacts are not registry releases.
 ## Publish a checked version
 
 Confirm the release commit and tested SDK/sidecar combination, and create the
-matching `v0.1.1` tag at that exact main commit. The workflow rejects a missing or
+matching `v0.2.0` tag at that exact main commit. The workflow rejects a missing or
 mismatched tag. Its publishing environment allows only `main`.
 
 ```sh
-gh workflow run release.yml --ref main -f version=0.1.1 -F publish=true
+gh workflow run release.yml --ref main -f version=0.2.0 -F publish=true
 ```
 
 An explicit publish run promotes the same verified CI artifact.
@@ -39,32 +38,12 @@ GitHub release afterward; do not blindly repeat a partially completed upload.
 ## npm
 
 Package: [@authrail/sdk-node](https://www.npmjs.com/package/@authrail/sdk-node).
-GitHub environment: **npm**. The initial interactive publication succeeded.
-GitHub trusted publishing has not yet been configured, so do not assume the
-OIDC upload step can authenticate.
+The npm package trusts the GitHub Actions workflow `release.yml` in
+`AuthRail/authrail-sdk-node` with the `npm` environment and permission to run
+`npm publish`. The publish job authenticates with OIDC and uploads the checked
+tarball. Inspect the public registry before retrying an interrupted upload.
 
-Until it is configured, download the checked `release-package` artifact, verify
-`SHA256SUMS`, and publish that exact tarball interactively:
-
-```sh
-shasum -a 256 -c SHA256SUMS
-npm login
-npm publish ./authrail-sdk-node-0.1.1.tgz --access public --ignore-scripts
-```
-
-On Linux, `sha256sum -c SHA256SUMS` also verifies checksums. Complete npm's 2FA
-prompt yourself; no API token needs to enter GitHub or chat. Verify the public
-package, then attach the checked tarball/checksums to the matching GitHub release.
-Do not invoke the OIDC publishing job for a version already uploaded interactively.
-
-For later automated uploads, configure the package's GitHub Actions trusted
-publisher: owner `AuthRail`, repository `authrail-sdk-node`, workflow
-`release.yml`, environment `npm`, with `npm publish` allowed. Configure it near
-its first use: a new configuration expires after two days without a successful
-publication. Only use the automated publish run once that trust exists.
-The interactive upload does not claim GitHub OIDC provenance.
-
-After publishing, verify `npm install @authrail/sdk-node@0.1.1` in an empty app,
+After publishing, verify `npm install @authrail/sdk-node@0.2.0` in an empty app,
 including public TypeScript declarations and the connected Runtime flow.
 
 [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/)
