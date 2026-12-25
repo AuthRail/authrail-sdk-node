@@ -86,7 +86,8 @@ export async function readContextual(connection: ContextualConnection, call: Obs
   const seen = new Set<string>();
   for (const requirement of plan.requirements) {
     if (!jsonObject(requirement) || typeof requirement.railVersionId !== 'string' ||
-      !uuid.test(requirement.railVersionId)) {
+      !uuid.test(requirement.railVersionId) || (Object.hasOwn(requirement, "checkId") &&
+      (typeof requirement.checkId !== "string" || !uuid.test(requirement.checkId)))) {
       throw new Error('Contextual requirement is invalid');
     }
     const fallback = plan.formatVersion===2 && !Object.hasOwn(requirement,'assessment');
@@ -97,7 +98,7 @@ export async function readContextual(connection: ContextualConnection, call: Obs
       !Array.isArray(assessment.fields) || assessment.fields.length < 1 || assessment.fields.length > 4) {
       throw new Error('Contextual assessment is invalid');
     }
-    const identity = `${requirement.railVersionId}:${assessment.id}`;
+    const identity = `${requirement.railVersionId}:${requirement.checkId ?? ""}:${assessment.id}`;
     if (seen.has(identity)) throw new Error('Contextual assessment is duplicated');
     seen.add(identity);
     const selected: string[] = [];
@@ -123,7 +124,8 @@ export async function readContextual(connection: ContextualConnection, call: Obs
     const statement = fields([
       ['type', goJSON(fallback ? 'authrail.contextual.request.v2':'authrail.contextual.request.v1')], ['organisationId', goJSON(connection.organisationId)],
       ['deploymentId', goJSON(connection.deploymentId)], ['bundleId', goJSON(plan.bundleId)],
-      ['railVersionId', goJSON(requirement.railVersionId)], ...(!fallback ? [['assessmentId',goJSON(assessment.id)] as [string,string]]:[]),
+      ['railVersionId', goJSON(requirement.railVersionId)],
+      ...(typeof requirement.checkId === 'string' ? [['checkId', goJSON(requirement.checkId)] as [string, string]] : []), ...(!fallback ? [['assessmentId',goJSON(assessment.id)] as [string,string]]:[]),
       ['operationVersionId', goJSON(call.operationVersionId)], ['requestId', goJSON(call.requestId)],
       ['phase', goJSON(phase)], ['inputSha256', goJSON(inputSha256)],
       ['attributionSha256', goJSON(attributionSha256)],
@@ -131,6 +133,7 @@ export async function readContextual(connection: ContextualConnection, call: Obs
       ['issuedAt', goJSON(issuedAt)], ['expiresAt', goJSON(expiresAt)],
     ]);
     const body = { formatVersion: fallback ? 2:1, bundleId: plan.bundleId, railVersionId: requirement.railVersionId,
+      ...(typeof requirement.checkId === "string" ? { checkId: requirement.checkId } : {}),
       ...(!fallback ? {assessmentId:assessment.id}:{}), operationVersionId: call.operationVersionId, requestId: call.requestId,
       phase, inputSha256, attributionSha256, material: materialBytes.toString('base64url'), keySha256,
       proof: { issuedAt, expiresAt, signature: sign(null, Buffer.from(statement), connection.executorPrivateKey).toString('base64url') } };

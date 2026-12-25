@@ -6,6 +6,7 @@ import { freezeContext, goJSON, jsonObject } from '../observe/protocol.js';
 
 type Requirement = {
   railVersionId: string;
+  checkId?: string;
   ruleId: string;
   kind: 'sanitize' | 'transform' | 'isolate';
   handlerId: string;
@@ -109,8 +110,8 @@ function parsePlan(value: unknown, operationVersionId: string, phase: Phase) {
   const seen = new Set<string>();
   for (const raw of value.requirements) {
     if (!jsonObject(raw) || !sameKeys(raw, ['railVersionId', 'ruleId', 'kind', 'handlerId',
-      'handlerVersion', 'target']) || typeof raw.railVersionId !== 'string' ||
-      !uuid.test(raw.railVersionId) || typeof raw.ruleId !== 'string' || !identifier.test(raw.ruleId) ||
+      'handlerVersion', 'target', ...(Object.hasOwn(raw, 'checkId') ? ['checkId'] : [])]) || typeof raw.railVersionId !== 'string' ||
+      !uuid.test(raw.railVersionId) || (Object.hasOwn(raw, "checkId") && (typeof raw.checkId !== "string" || !uuid.test(raw.checkId))) || typeof raw.ruleId !== 'string' || !identifier.test(raw.ruleId) ||
       !['sanitize', 'transform', 'isolate'].includes(String(raw.kind)) ||
       typeof raw.handlerId !== 'string' || !identifier.test(raw.handlerId) ||
       typeof raw.handlerVersion !== 'string' || !digest.test(raw.handlerVersion) ||
