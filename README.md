@@ -33,7 +33,7 @@ npm install @authrail/sdk-node
 npm list @authrail/sdk-node
 ```
 
-Match the installed SDK to its sidecar. Use [the 0.1.1 guide](https://github.com/AuthRail/authrail-sdk-node/blob/v0.1.1/README.md) with guided sidecar 0.2.0. SDK 0.2.0 uses sidecar 0.3.0 for deployment discovery and signed checks.
+Choose the Sidecar release from the [SDK compatibility guide](https://docs.authrail.io/docs/compatibility).
 
 For a local rule check, the SDK sends the function arguments and result to the sidecar over loopback. AuthRail receives a decision record with identifiers and digests. When the application reports an outcome, the sidecar forwards its signed receipt, which can include a provider reference. Review summaries can also disclose fields the application supplies. Enabling Contextual AI or invoking a hosted model sends content for that separate request.
 
@@ -43,4 +43,4 @@ For a local rule check, the SDK sends the function arguments and result to the s
 2. Start the sidecar beside your application and connect the SDK. With sidecar 0.3.0, Docker users can pull `authrail/authrail-sidecar:0.3.0` from Docker Hub. The [Compose guide](https://github.com/AuthRail/authrail-sidecar/blob/main/docker/README.md) covers credentials, storage and readiness.
 3. [Observe a call](INTEGRATION.md#observe-your-first-action) to see the decision. [Use Enforce](INTEGRATION.md#protect-a-tool-with-enforce) when the function should run only after permission is granted.
 
-[Payment callback](examples/enforce-payment.mjs) · [Integration guide for this SDK](INTEGRATION.md) · [SDK and sidecar versions](https://github.com/AuthRail/authrail-sidecar/blob/main/COMPATIBILITY.md)
+[Payment callback](examples/enforce-payment.mjs) · [Integration guide for this SDK](INTEGRATION.md) · [SDK and sidecar versions](https://docs.authrail.io/docs/compatibility)
