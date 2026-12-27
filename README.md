@@ -44,3 +44,11 @@ For a local rule check, the SDK sends the function arguments and result to the s
 3. [Observe a call](INTEGRATION.md#observe-your-first-action) to see the decision. [Use Enforce](INTEGRATION.md#protect-a-tool-with-enforce) when the function should run only after permission is granted.
 
 [Payment callback](examples/enforce-payment.mjs) · [Integration guide for this SDK](INTEGRATION.md) · [SDK and sidecar versions](https://docs.authrail.io/docs/compatibility)
+
+## Unified Rails compatibility
+
+SDK 0.2.1 carries unified check identities for Guard processing and Contextual AI. Use Sidecar 0.4.2 for unified Rails. SDK 0.2.0 and Sidecar 0.4.1 remain a supported pairing for existing Rails.
+
+## Local Git checks
+
+Install Lefthook 2.2.4 and run `lefthook install` from this repository.

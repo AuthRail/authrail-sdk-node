@@ -1,0 +1,8 @@
+pre-commit:
+  commands:
+    build:
+      run: npm run build
+pre-push:
+  commands:
+    test:
+      run: npm test
