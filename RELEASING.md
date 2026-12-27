@@ -11,7 +11,7 @@ the checked package with its source commit and checksums for 14 days.
 Run the **Release** workflow from that same `main` commit with publishing disabled:
 
 ```sh
-gh workflow run release.yml --ref main -f version=0.2.0 -F publish=false
+gh workflow run release.yml --ref main -f version=0.2.1 -F publish=false
 ```
 
 The workflow requires the latest push CI run for that exact commit to have
@@ -23,11 +23,11 @@ artifacts are not registry releases.
 ## Publish a checked version
 
 Confirm the release commit and tested SDK/sidecar combination, and create the
-matching `v0.2.0` tag at that exact main commit. The workflow rejects a missing or
+matching `v0.2.1` tag at that exact main commit. The workflow rejects a missing or
 mismatched tag. Its publishing environment allows only `main`.
 
 ```sh
-gh workflow run release.yml --ref main -f version=0.2.0 -F publish=true
+gh workflow run release.yml --ref main -f version=0.2.1 -F publish=true
 ```
 
 An explicit publish run promotes the same verified CI artifact.
@@ -43,7 +43,7 @@ The npm package trusts the GitHub Actions workflow `release.yml` in
 `npm publish`. The publish job authenticates with OIDC and uploads the checked
 tarball. Inspect the public registry before retrying an interrupted upload.
 
-After publishing, verify `npm install @authrail/sdk-node@0.2.0` in an empty app,
+After publishing, verify `npm install @authrail/sdk-node@0.2.1` in an empty app,
 including public TypeScript declarations and the connected Runtime flow.
 
 [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/)
