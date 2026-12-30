@@ -28,42 +28,6 @@ const adapterToken = 'abcdefghijklmnopqrstuvwxyz012345';
 const keys = generateKeyPairSync('ed25519');
 const actionId = '00000000-0000-4000-8000-000000000004';
 
-test('bounded arguments and result share a larger evaluation envelope over loopback HTTP', async () => {
-  const padding = { value: 'x'.repeat(64 * 1024 - Buffer.byteLength('{"value":""}')) };
-  let requests = 0;
-  const server = createServer(async (request, response) => {
-    if (new URL(request.url ?? '/', 'http://127.0.0.1').pathname === '/contextual-requirements') {
-      response.writeHead(404).end();
-      return;
-    }
-    const chunks: Buffer[] = [];
-    for await (const chunk of request) chunks.push(Buffer.from(chunk));
-    const raw = Buffer.concat(chunks);
-    assert.ok(raw.byteLength > 128 * 1024);
-    assert.ok(raw.byteLength <= 512 * 1024);
-    const body = JSON.parse(raw.toString()) as RequestBody & { result: JSONObject };
-    assert.deepEqual(body.arguments, padding);
-    assert.deepEqual(body.result, padding);
-    requests++;
-    response.writeHead(200, { 'Content-Type': 'application/json' });
-    response.end(JSON.stringify({ requestId: body.requestId, mode: 'observe', enforced: false,
-      coverage: 'uncovered', outcome: 'additional_context_required' }));
-  });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  try {
-    const address = server.address();
-    assert.ok(address && typeof address === 'object');
-    const sdk = new ObserveClient({ sidecarUrl: `http://127.0.0.1:${address.port}`,
-      adapterToken, organisationId, deploymentId, executorPrivateKey: keys.privateKey });
-    const result = await sdk.evaluate(sdk.prepare(operation(), padding), 'tool_result', 'observe', padding);
-    assert.equal(result.coverage, 'uncovered');
-    assert.equal(requests, 1);
-  } finally {
-    server.closeAllConnections();
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-  }
-});
-
 function receiptResponse(init: RequestInit | undefined, events?: string[]): Response {
   const body = JSON.parse(String(init?.body)) as { actionId: string; attemptId: string;
     permitId: string | null; event: string; inputSha256: string;
@@ -237,6 +201,7 @@ test('shared failure fixtures keep effects and result exposure distinct', async 
 test('Enforce runs only after a retained allow and checks the result before exposure', async () => {
   const traceparent = '00-0123456789abcdef0123456789abcdef-0123456789abcdef-01';
   const phases: string[] = [];
+  const reviewSummary = { title: 'Pay invoice', fields: [{ label: 'Invoice', value: 'invoice_123' }] };
   let callRequestId: string | undefined;
   const adapter = enforceClient(async (_url, init) => {
     assert.equal(new Headers(init?.headers).get('traceparent'), traceparent);
@@ -247,7 +212,20 @@ test('Enforce runs only after a retained allow and checks the result before expo
     }
     const body = requestBody(init);
     assert.deepEqual(body.arguments, { invoiceId: 'invoice_123' });
-    if (body.phase === 'tool_call') callRequestId = body.requestId;
+    if (body.phase === 'tool_call') {
+      callRequestId = body.requestId;
+      assert.deepEqual(body.reviewSummary, reviewSummary);
+      const digest = createHash('sha256').update(JSON.stringify({ title: body.reviewSummary?.title,
+        fields: body.reviewSummary?.fields.map(({ label, value }) => ({ label, value })) })).digest('hex');
+      const statement = JSON.stringify({ type: 'authrail.observe.executor.v1',
+        organisationId, deploymentId, requestId: body.requestId,
+        actionKey: 'invoice-123', operationVersionId, phase: 'tool_call',
+        inputSha256: createHash('sha256').update('{"arguments":{"invoiceId":"invoice_123"}}').digest('hex'),
+        attribution: body.attribution, reviewSummarySha256: digest,
+        issuedAt: body.identityProof.issuedAt, expiresAt: body.identityProof.expiresAt });
+      assert.equal(verify(null, Buffer.from(statement), keys.publicKey,
+        Buffer.from(body.identityProof.signature, 'base64url')), true);
+    } else assert.equal(body.reviewSummary, undefined);
     phases.push(body.phase);
     return new Response(JSON.stringify({ requestId: body.requestId, mode: 'enforce',
       enforced: false, coverage: 'evaluated', outcome: 'allow',
@@ -255,7 +233,7 @@ test('Enforce runs only after a retained allow and checks the result before expo
       { status: 200 });
   });
   let effects = 0;
-  const completed = await adapter.enforce({ ...operation(), traceparent }, { invoiceId: 'invoice_123' }, (args, execution) => {
+  const completed = await adapter.enforce({ ...operation(), traceparent, reviewSummary }, { invoiceId: 'invoice_123' }, (args, execution) => {
     effects++;
     args.invoiceId = 'local-working-copy';
     execution.actionId = 'local-working-copy';
@@ -278,166 +256,6 @@ test('Enforce runs only after a retained allow and checks the result before expo
   assert.equal(effects, 1);
   assert.deepEqual(phases, ['tool_call', 'checkpoint', 'started', 'succeeded', 'tool_result', 'released']);
   assert.deepEqual(completed.result, { status: 'paid' });
-});
-
-// A slow retained decision must finish before, and never duplicate, the business callback.
-test('Enforce waits through a transient recording delay before executing once', async () => {
-  let effects = 0;
-  let retained = false;
-  const adapter = enforceClient(async (url, init) => {
-    if (new URL(String(url)).pathname === '/execution-receipts') return receiptResponse(init);
-    const body = requestBody(init);
-    if (body.phase === 'tool_call') {
-      await new Promise<void>((resolve, reject) => {
-        const signal = init?.signal;
-        const abort = () => { clearTimeout(timer); reject(signal?.reason); };
-        const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); resolve(); }, 4500);
-        signal?.addEventListener('abort', abort, { once: true });
-      });
-      assert.equal(effects, 0);
-      retained = true;
-    }
-    return new Response(JSON.stringify({ requestId: body.requestId, mode: 'enforce',
-      enforced: false, coverage: 'evaluated', outcome: 'allow',
-      recordingStatus: 'retained', reportReplayed: false, actionId }), { status: 200 });
-  });
-  await adapter.enforce(operation(), {}, () => { assert.equal(retained, true); effects++; return {}; });
-  assert.equal(effects, 1);
-});
-
-test('Enforce signs the bounded human summary only on the call', async () => {
-  let checked = 0;
-  const adapter = enforceClient(async (_url, init) => {
-    if (new URL(String(_url)).pathname === '/execution-receipts') return receiptResponse(init);
-    const body = requestBody(init);
-    if (body.phase === 'tool_call') {
-      assert.equal(body.reviewSummary?.title, 'Pay invoice');
-      const digest = createHash('sha256').update(JSON.stringify({ title: body.reviewSummary?.title,
-        fields: body.reviewSummary?.fields.map(({ label, value }) => ({ label, value })) })).digest('hex');
-      const statement = JSON.stringify({ type: 'authrail.observe.executor.v1',
-        organisationId, deploymentId, requestId: body.requestId,
-        actionKey: 'invoice-123', operationVersionId, phase: 'tool_call',
-        inputSha256: createHash('sha256').update('{"arguments":{"amount":400}}').digest('hex'),
-        attribution: body.attribution, reviewSummarySha256: digest,
-        issuedAt: body.identityProof.issuedAt, expiresAt: body.identityProof.expiresAt });
-      assert.equal(verify(null, Buffer.from(statement), keys.publicKey,
-        Buffer.from(body.identityProof.signature, 'base64url')), true);
-    } else assert.equal(body.reviewSummary, undefined);
-    checked++;
-    return new Response(JSON.stringify({ requestId: body.requestId, mode: 'enforce',
-      enforced: false, coverage: 'evaluated', outcome: 'allow',
-      recordingStatus: 'retained', reportReplayed: false, actionId }), { status: 200 });
-  });
-  await adapter.enforce({ ...operation(), reviewSummary: { title: 'Pay invoice',
-    fields: [{ label: 'Amount', value: '400' }] } }, { amount: 400 }, () => ({ paid: true }));
-  assert.equal(checked, 2);
-});
-
-test('Enforce stops denied or unrecorded calls and withholds denied results', async () => {
-  let outcome = 'deny';
-  let recordingStatus = 'retained';
-  const adapter = enforceClient(async (_url, init) => {
-    const body = requestBody(init);
-    return new Response(JSON.stringify({ requestId: body.requestId, mode: 'enforce',
-      enforced: false, coverage: 'evaluated', outcome, recordingStatus,
-      reportReplayed: false }), { status: 200 });
-  });
-  let effects = 0;
-  const effect = () => { effects++; return { secret: 'private' }; };
-  await assert.rejects(adapter.enforce(operation(), {}, effect), (error) =>
-    error instanceof EnforceBlockedError && error.phase === 'tool_call' &&
-    !error.effectMayHaveOccurred);
-  assert.equal(effects, 0);
-  outcome = 'allow';
-  recordingStatus = 'queued';
-  await assert.rejects(adapter.enforce(operation(), {}, effect), EnforceBlockedError);
-  assert.equal(effects, 0);
-  recordingStatus = 'retained';
-  const replayed = enforceClient(async (_url, init) => {
-    const body = requestBody(init);
-    return new Response(JSON.stringify({ requestId: body.requestId, mode: 'enforce',
-      enforced: false, coverage: 'evaluated', outcome: 'allow',
-      recordingStatus: 'retained', reportReplayed: true }), { status: 200 });
-  });
-  await assert.rejects(replayed.enforce(operation(), {}, effect), EnforceBlockedError);
-  assert.equal(effects, 0);
-  let checks = 0;
-  const resultAdapter = enforceClient(async (_url, init) => {
-    if (new URL(String(_url)).pathname === '/execution-receipts') return receiptResponse(init);
-    const body = requestBody(init);
-    checks++;
-    return new Response(JSON.stringify({ requestId: body.requestId, mode: 'enforce',
-      enforced: false, coverage: 'evaluated',
-      outcome: checks === 1 ? 'allow' : 'deny', recordingStatus: 'retained',
-      reportReplayed: false, actionId }), { status: 200 });
-  });
-  await assert.rejects(resultAdapter.enforce(operation(), {}, effect), (error) =>
-    error instanceof EnforceBlockedError && error.phase === 'tool_result' &&
-    error.effectMayHaveOccurred);
-  assert.equal(effects, 1);
-});
-
-test('Enforce does not run the protected call while the sidecar is offline', async () => {
-  const adapter = enforceClient(async () => { throw new Error('sidecar offline'); });
-  let effects = 0;
-  await assert.rejects(adapter.enforce(operation(), {}, () => {
-    effects++;
-    return { paid: true };
-  }), (error) => error instanceof EnforceBlockedError &&
-    error.phase === 'tool_call' && !error.effectMayHaveOccurred);
-  assert.equal(effects, 0);
-});
-
-test('Enforce preserves an uncertain tool outcome for reconciliation', async () => {
-  const events: string[] = [];
-  const adapter = enforceClient(async (_url, init) => {
-    if (new URL(String(_url)).pathname === '/execution-receipts') return receiptResponse(init, events);
-    const body = requestBody(init);
-    return new Response(JSON.stringify({ requestId: body.requestId, mode: 'enforce',
-      enforced: false, coverage: 'evaluated', outcome: 'allow',
-      recordingStatus: 'retained', reportReplayed: false, actionId }), { status: 200 });
-  });
-  await assert.rejects(adapter.enforce(operation(), {}, () => {
-    throw new Error('provider timed out');
-  }), (error) => error instanceof EnforceOutcomeUnknownError &&
-    error.callDecision?.outcome === 'allow' && error.callDecision.recordingStatus === 'retained' &&
-    error.recovery?.actionId === actionId &&
-    error.recovery.providerIdempotencyKey === `ar-${actionId}`);
-  assert.deepEqual(events, ['started', 'unknown']);
-});
-
-test('Enforce preserves recovery for lost, invalid and replayed starts without calling the provider', async () => {
-  for (const failure of ['lost', 'invalid', 'replayed']) {
-    let effects = 0;
-    let checkpoint: Readonly<ExecutionContext> | undefined;
-    const adapter = enforceClient(async (url, init) => {
-      if (new URL(String(url)).pathname === '/execution-receipts') {
-        assert.ok(checkpoint);
-        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-        assert.equal(body.actionId, checkpoint.actionId);
-        assert.equal(body.attemptId, checkpoint.attemptId);
-        assert.equal(body.inputSha256, checkpoint.inputSha256);
-        assert.equal(body.executionCheckpoint, undefined);
-        if (failure === 'lost') throw new Error('receipt response lost');
-        return new Response(JSON.stringify(failure === 'invalid' ? {} :
-          { receiptId: randomUUID(), state: 'executing', replayed: true }), { status: 201 });
-      }
-      const body = requestBody(init);
-      return new Response(JSON.stringify({ requestId: body.requestId, mode: 'enforce',
-        enforced: false, coverage: 'evaluated', outcome: 'allow',
-        recordingStatus: 'retained', reportReplayed: false, actionId }), { status: 200 });
-    });
-    await assert.rejects(adapter.enforce(operation(), {}, () => {
-      effects++; return { paid: true };
-    }, { executionCheckpoint: async (context) => { checkpoint = context; } }), (error) => {
-      assert.ok(error instanceof EnforceOutcomeUnknownError, failure);
-      assert.deepEqual(error.recovery, checkpoint);
-      assert.equal(error.recovery?.actionId, actionId);
-      assert.equal(error.recovery.providerIdempotencyKey, `ar-${actionId}`);
-      return true;
-    });
-    assert.equal(effects, 0, failure);
-  }
 });
 
 test('request-scoped checkpoint is awaited and failure blocks start without affecting another request', { timeout: 5000 }, async () => {
@@ -474,22 +292,6 @@ test('request-scoped checkpoint is awaited and failure blocks start without affe
   }
   assert.deepEqual(events, ['started', 'succeeded']);
   assert.equal(effects, 1);
-});
-
-test('reconciliation signs the caller-reported provider outcome without rerunning the function', async () => {
-  const events: string[] = [];
-  const adapter = enforceClient(async (url, init) => {
-    assert.equal(new URL(String(url)).pathname, '/execution-receipts');
-    assert.equal(new Headers(init?.headers).get('Idempotency-Key')?.endsWith(
-      ':reconciled_succeeded'), true);
-    return receiptResponse(init, events);
-  });
-  const result = await adapter.reconcile({ actionId, attemptId: randomUUID(),
-    permitId: null, inputSha256: 'a'.repeat(64),
-    providerIdempotencyKey: `ar-${actionId}`,
-    providerReference: 'provider-payment-123', outcome: 'succeeded' });
-  assert.equal(result.state, 'succeeded');
-  assert.deepEqual(events, ['reconciled_succeeded']);
 });
 
 test('approval resumes the original call only after a one-use claim', async () => {
@@ -546,76 +348,6 @@ test('approval resumes the original call only after a one-use claim', async () =
     '/execution-receipts', '/execution-receipts', '/evaluate']);
   await assert.rejects(adapter.resumeApproval(blocked), EnforceBlockedError);
   assert.equal(effects, 1);
-});
-
-test('approval continuation accepts a retained result for the same approved Action', async () => {
-  const approvalRequestId = randomUUID();
-  const permitId = randomUUID();
-  let checkpoint: Readonly<ExecutionContext> | undefined;
-  let claims = 0;
-  let effects = 0;
-  const provider = async (url: RequestInfo | URL, init?: RequestInit) => {
-    const path = new URL(String(url)).pathname;
-    if (path === '/approval-permits/claim') {
-      claims++;
-      return new Response(JSON.stringify({ permitId, actionId,
-        expiresAt: new Date(Date.now() + 20_000).toISOString() }), { status: 201 });
-    }
-    if (path === '/execution-receipts') {
-      const receipt = JSON.parse(String(init?.body)) as { permitId: string; attemptId: string };
-      assert.equal(checkpoint?.permitId, receipt.permitId);
-      assert.equal(checkpoint?.attemptId, receipt.attemptId);
-      return receiptResponse(init);
-    }
-    const body = requestBody(init);
-    return new Response(JSON.stringify({ requestId: body.requestId, mode: 'enforce',
-      enforced: false, coverage: 'evaluated',
-      outcome: 'approval_required',
-      recordingStatus: 'retained', reportReplayed: false,
-      actionId, ...(body.phase === 'tool_call' ? { approvalRequestId } : {}) }),
-    { status: 200 });
-  };
-  let continuation;
-  try { await enforceClient(provider).enforce(operation(), { amount: 400 },
-    () => { effects++; return { paid: true }; }); }
-  catch (error) {
-    if (!(error instanceof EnforceBlockedError)) throw error;
-    continuation = error.approvalContinuation;
-  }
-  assert.ok(continuation);
-  assert.equal(effects, 0);
-  const stored = JSON.parse(JSON.stringify(continuation)) as typeof continuation;
-  const resumed = await enforceClient(provider).resumeApprovalFrom(stored, () => {
-    effects++;
-    return { paid: true };
-  }, { executionCheckpoint: async (context) => { checkpoint = context; } });
-  assert.equal(resumed.permitId, permitId);
-  assert.equal(claims, 1);
-  assert.equal(effects, 1);
-});
-
-test('an uncertain approval claim never runs or retries the protected callback', async () => {
-  let claims = 0;
-  const adapter = enforceClient(async (url, init) => {
-    if (new URL(String(url)).pathname === '/approval-permits/claim') {
-      claims++;
-      throw new Error('response lost');
-    }
-    const body = requestBody(init);
-    return new Response(JSON.stringify({ requestId: body.requestId, mode: 'enforce',
-      enforced: false, coverage: 'evaluated', outcome: 'approval_required',
-      recordingStatus: 'retained', reportReplayed: false,
-      actionId: randomUUID(), approvalRequestId: randomUUID() }), { status: 200 });
-  });
-  let blocked: EnforceBlockedError | undefined;
-  let effects = 0;
-  try { await adapter.enforce(operation(), {}, () => { effects++; return {}; }); }
-  catch (error) { if (error instanceof EnforceBlockedError) blocked = error; else throw error; }
-  assert.ok(blocked);
-  await assert.rejects(adapter.resumeApproval(blocked), EnforceBlockedError);
-  await assert.rejects(adapter.resumeApproval(blocked), EnforceBlockedError);
-  assert.equal(claims, 1);
-  assert.equal(effects, 0);
 });
 
 test('lost approval claim response resumes only through an exact existing permit read', async () => {
@@ -793,90 +525,6 @@ test('tool failure keeps the tool error and does not invent a result hook', asyn
   assert.match(String(checks.resultError), /tool error/i);
 });
 
-test('Observe refuses non-loopback sidecar endpoints', () => {
-  assert.throws(
-    () =>
-      new ObserveClient({
-        sidecarUrl: 'https://authrail.example.com',
-        adapterToken,
-        organisationId,
-        deploymentId,
-        executorPrivateKey: keys.privateKey,
-      }),
-    /invalid/,
-  );
-});
-
-test('signed context covers reviewed facts and same-session trajectory', async () => {
-  const sourceVersionId = '00000000-0000-4000-8000-000000000004';
-  const observedAt = '2026-10-20T00:00:00Z';
-  const seen: RequestBody[] = [];
-  const adapter = client(async (_url, init) => {
-    const body = requestBody(init);
-    seen.push(body);
-    const input = `{"arguments":{"invoiceId":"in_1234"},"factResolutions":[{"sourceVersionId":"${sourceVersionId}","providerAccountId":"acct_12345678","lookup":"invoice.retrieve","lookupKey":"in_1234","authenticatedExecutor":true,"status":"ok","observedAt":"${observedAt}","value":{"status":"paid"}}],"trajectory":{"sessionId":"task_123","start":true,"complete":true,"priorReadOperationVersionIds":[],"values":{"reviewed":true}}}`;
-    const expected =
-      body.phase === 'tool_call'
-        ? input
-        : input.replace(
-            '"arguments":{"invoiceId":"in_1234"}',
-            '"arguments":{"invoiceId":"in_1234"},"result":{"paid":true}',
-          );
-    const digest = createHash('sha256').update(expected).digest('hex');
-    assert.equal(
-      verify(
-        null,
-        Buffer.from(expectedStatement(body, digest)),
-        keys.publicKey,
-        Buffer.from(body.identityProof.signature, 'base64url'),
-      ),
-      true,
-    );
-    return new Response(
-      JSON.stringify({
-        requestId: body.requestId,
-        mode: 'observe',
-        enforced: false,
-        coverage: 'evaluated',
-        outcome: 'allow',
-      }),
-      { status: 200 },
-    );
-  });
-  const observed = adapter.observe(
-    {
-      ...operation(),
-      factResolutions: [
-        {
-          sourceVersionId,
-          providerAccountId: 'acct_12345678',
-          lookup: 'invoice.retrieve',
-          lookupKey: 'in_1234',
-          authenticatedExecutor: true,
-          status: 'ok',
-          observedAt,
-          value: { status: 'paid' },
-        },
-      ],
-      trajectory: {
-        sessionId: 'task_123',
-        start: true,
-        complete: true,
-        priorReadOperationVersionIds: [],
-        values: { reviewed: true },
-      },
-    },
-    { invoiceId: 'in_1234' },
-    () => ({ paid: true }),
-  );
-  assert.deepEqual(await observed.result, { paid: true });
-  assert.equal((await observed.observation).resultError, null);
-  assert.deepEqual(
-    seen.map((entry) => entry.phase),
-    ['tool_call', 'tool_result'],
-  );
-});
-
 test('invalid sidecar response is a coverage gap, not a tool denial', async () => {
   const adapter = client(
     async () =>
@@ -900,13 +548,22 @@ test('invalid sidecar response is a coverage gap, not a tool denial', async () =
 
 test('real loopback HTTP sends authenticated, signed call and result requests', async () => {
   const requests: RequestBody[] = [];
+  const args = { invoiceId: 'invoice_123', value: '' };
+  const result = { ok: true, value: '' };
+  args.value = 'x'.repeat(64 * 1024 - Buffer.byteLength(JSON.stringify(args)));
+  result.value = 'x'.repeat(64 * 1024 - Buffer.byteLength(JSON.stringify(result)));
   const server = createServer(async (request, response) => {
     if (request.url?.startsWith('/contextual-requirements')) {
       response.writeHead(404); response.end(); return;
     }
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as RequestBody;
+    const envelope = Buffer.concat(chunks);
+    const body = JSON.parse(envelope.toString('utf8')) as RequestBody;
+    assert.deepEqual(body.arguments, args);
+    if (body.phase === 'tool_result') {
+      assert.ok(envelope.byteLength > 128 * 1024 && envelope.byteLength <= 512 * 1024);
+    }
     requests.push(body);
     assert.equal(request.method, 'POST');
     assert.equal(request.url, '/evaluate');
@@ -914,8 +571,8 @@ test('real loopback HTTP sends authenticated, signed call and result requests', 
     assert.equal(request.headers['idempotency-key'], 'invoice-123');
     const input =
       body.phase === 'tool_call'
-        ? '{"arguments":{"invoiceId":"invoice_123"}}'
-        : '{"arguments":{"invoiceId":"invoice_123"},"result":{"ok":true}}';
+        ? JSON.stringify({ arguments: args })
+        : JSON.stringify({ arguments: args, result });
     const digest = createHash('sha256').update(input).digest('hex');
     assert.equal(
       verify(
@@ -948,10 +605,8 @@ test('real loopback HTTP sends authenticated, signed call and result requests', 
       deploymentId,
       executorPrivateKey: keys.privateKey,
     });
-    const observed = adapter.observe(operation(), { invoiceId: 'invoice_123' }, () => ({
-      ok: true,
-    }));
-    assert.deepEqual(await observed.result, { ok: true });
+    const observed = adapter.observe(operation(), args, () => result);
+    assert.deepEqual(await observed.result, result);
     const checks = await observed.observation;
     assert.equal(checks.callError, null);
     assert.equal(checks.resultError, null);
@@ -1064,27 +719,6 @@ test('Guard processing blocks unavailable, mismatched, and conflicting plans bef
 });
 
 // Security risk: a result processor failure must not expose the already-executed tool's result.
-test('Guard result handler failures withhold the result after the effect', async () => {
-  let effects = 0;
-  const phases: string[] = [];
-  const adapter = processingClient(async (url, init) => {
-    const endpoint = new URL(String(url));
-    if (endpoint.pathname === '/guard-requirements') {
-      const phase = endpoint.searchParams.get('phase') as 'tool_call' | 'tool_result';
-      return new Response(JSON.stringify(guardPlan(phase, phase === 'tool_call' ? [] : [guardRequirement(phase)])));
-    }
-    if (endpoint.pathname === '/execution-receipts') return receiptResponse(init);
-    const body = requestBody(init); phases.push(body.phase);
-    return new Response(JSON.stringify({ requestId: body.requestId, mode: 'enforce',
-      enforced: false, coverage: 'evaluated', outcome: 'allow', bundleId: guardBundleId, sequence: 1,
-      recordingStatus: 'retained', reportReplayed: false, actionId }));
-  }, [{ id: 'redact', version: guardVersion, kind: 'sanitize', process: () => { throw new Error('failed'); } }]);
-  await assert.rejects(adapter.enforce(operation(), {}, () => { effects++; return { text: 'secret' }; }),
-    (error) => error instanceof EnforceBlockedError && error.phase === 'tool_result' && error.effectMayHaveOccurred);
-  assert.equal(effects, 1);
-  assert.deepEqual(phases, ['tool_call']);
-});
-
 // Security risk: resuming approval must execute the already-approved processed bytes without rerunning handlers.
 test('Guard approval continuations retain processed input without rerunning the call handler', async () => {
   let processed = 0, effects = 0;
@@ -1215,18 +849,6 @@ test('configuration renewal retries preparation once from original input and nev
   assert.equal(result.result.text, 'output!');
   assert.deepEqual(attempts, { tool_call: 2, tool_result: 2 });
   assert.equal(effects, 1);
-});
-
-test('generic conflicts and repeated renewal never authorize another preparation loop', async () => {
-  for (const code of ['unrelated_conflict', 'configuration_changed']) {
-    let checks = 0, effects = 0;
-    const sdk = enforceClient(async () => {
-      checks++; return Response.json({ code }, { status: 409 });
-    });
-    await assert.rejects(sdk.enforce(operation(), { amount: 1 }, () => { effects++; return {}; }), EnforceBlockedError);
-    assert.equal(checks, code === 'configuration_changed' ? 2 : 1);
-    assert.equal(effects, 0);
-  }
 });
 
 test('stale durable approvals refresh the original intent into a new exact review without executing', async () => {

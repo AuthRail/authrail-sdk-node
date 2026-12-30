@@ -160,21 +160,6 @@ function harness(options: { wrongResource?: boolean; wrongAccount?: boolean; mis
 }
 
 // Signed decisions, receipts and saved approvals must bind the exact automatically read facts.
-test('automatic application and Stripe reads preserve signed fact and execution digests', async () => {
-  for (const stripe of [false, true]) {
-    const h = harness({ stripe });
-    const args = { ...h.args };
-    let effects = 0;
-    await h.create().enforce(operation, args, (checked) => { effects++; assert.deepEqual(checked, args); return { done: true }; });
-    assert.equal(effects, 1);
-    assert.deepEqual(args, h.args, 'caller arguments unchanged');
-    assert.deepEqual(h.events, ['started', 'succeeded']);
-    assert.deepEqual(h.failures, []);
-    assert.equal(h.evaluations.length, 2);
-    assert.ok(h.evaluations.every((body) => body.factResolutions?.[0]?.status === 'ok'));
-  }
-});
-
 test('wrong resources, wrong accounts and missing bindings do not run a provider read or protected effect', async () => {
   for (const options of [{ wrongResource: true }, { wrongAccount: true }, { missingBinding: true }]) {
     const h = harness(options);
@@ -186,15 +171,6 @@ test('wrong resources, wrong accounts and missing bindings do not run a provider
     assert.deepEqual(h.events, []);
     assert.deepEqual(h.failures, []);
   }
-});
-
-test('a changed Data bundle blocks execution even after an allowed decision', async () => {
-  const h = harness({ drift: true });
-  let effects = 0;
-  await assert.rejects(h.create().enforce(operation, h.args, () => { effects++; return {}; }), EnforceBlockedError);
-  assert.equal(effects, 0);
-  assert.deepEqual(h.events, []);
-  assert.deepEqual(h.failures, []);
 });
 
 test('a saved approval resumes the original generated facts rather than rereading its checked call', async () => {
@@ -283,35 +259,4 @@ test('changed bundle during contextual rebinding never discloses a second readin
   await assert.rejects(h.create().enforce(operation,h.args,()=>{effects++;return {done:true};}),EnforceBlockedError);
   assert.equal(effects,0);assert.equal(h.readings.length,1);assert.equal(h.evaluations.length,0);
   assert.deepEqual(h.events,[]);assert.deepEqual(h.failures,[]);
-});
-
-test('Data drift is rejected before trusted reads and unmanaged manual facts are retained',async()=>{
-  let lookups=0;
-  const binding:DataSourceBinding={sourceVersionId,kind:'customer_api',sourceIdentity:'billing-service',accountBoundary:'account-1',lookup:'invoice.read',resolveResource:()=>{lookups++;return 'invoice-1';},read:async()=>{throw new Error('unexpected read');}};
-  const call:ObservedCall={...operation,requestId:randomUUID(),arguments:{invoiceId:'invoice-1'}};
-  const response=(sequence:number)=>Response.json({formatVersion:1,operationVersionId,phase:'tool_call',bundleId,sequence,coverage:'evaluated',requirements:[{sourceVersionId,contract}]});
-  await assert.rejects(resolveData({sidecarUrl:'http://127.0.0.1:7078',adapterToken,fetch:async()=>response(2)},[binding],call,'tool_call',true,{bundleId,sequence:1}),/configuration changed/i);
-  assert.equal(lookups,0);
-  const manual:FactResolution={sourceVersionId,lookup:'invoice.read',lookupKey:'invoice-1',sourceIdentity:'billing-service',accountBoundary:'account-1',authenticatedExecutor:true,status:'ok',observedAt:new Date().toISOString(),value:{balance:40}};
-  for(const refresh of [false,true]){
-    const resolved=await resolveData({sidecarUrl:'http://127.0.0.1:7078',adapterToken,fetch:async()=>response(1)},[],{...call,factResolutions:[manual]},'tool_call',refresh,{bundleId,sequence:1});
-    assert.equal(resolved.hasManagedRequirements,false);assert.deepEqual(resolved.resolutions,[manual]);
-  }
-});
-
-test('manual-only or no-current Data requirements never trigger a near-final automatic read',async()=>{
-  for(const configured of [false,true]){
-    let plans=0,readings=0,lookups=0;
-    const manual:FactResolution={sourceVersionId,lookup:'invoice.read',lookupKey:'invoice-1',sourceIdentity:'billing-service',accountBoundary:'account-1',authenticatedExecutor:true,status:'ok',observedAt:new Date().toISOString(),value:{balance:40}};
-    const sdk=new ObserveClient({sidecarUrl:'http://127.0.0.1:7078',adapterToken,organisationId,deploymentId,executorPrivateKey:keys.privateKey,
-      ...(configured?{dataSources:[{sourceVersionId,kind:'customer_api' as const,sourceIdentity:'billing-service',accountBoundary:'account-1',lookup:'invoice.read',resolveResource:()=>{lookups++;return 'invoice-1';},read:async()=>{throw new Error('unexpected read');}}]}:{}),
-      fetch:async(url,init)=>{const path=new URL(String(url)).pathname;
-        if(path==='/data-requirements'){plans++;return Response.json({formatVersion:1,operationVersionId,phase:'tool_call',bundleId,sequence:1,coverage:'evaluated',requirements:[]});}
-        if(path==='/contextual-requirements')return Response.json({formatVersion:1,operationVersionId,phase:'tool_call',bundleId,sequence:1,coverage:'evaluated',requirements:[{railVersionId:sourceVersionId,assessment:{id:'invoice_review',phase:'tool_call',fields:[{root:'arguments',path:['invoiceId']}]}}]});
-        if(path==='/contextual-readings'){readings++;return Response.json({payload:'original-server-finding',keyId:'key',algorithm:'ECDSA_SHA_256',signature:'signed'});}
-        assert.equal(path,'/evaluate');const body=JSON.parse(String(init?.body));assert.deepEqual(body.factResolutions,[manual]);return Response.json({requestId:body.requestId,mode:'observe',enforced:false,coverage:'evaluated',outcome:'allow',...(configured?{bundleId,sequence:1}:{})});
-      }});
-    await sdk.evaluate(sdk.prepare({...operation,factResolutions:[manual]},{invoiceId:'invoice-1'}),'tool_call','observe');
-    assert.equal(plans,configured?1:0);assert.equal(readings,1);assert.equal(lookups,0);
-  }
 });

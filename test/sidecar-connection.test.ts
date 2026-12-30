@@ -45,21 +45,25 @@ test('connect binds signed application checks to the identity returned by the au
   assert.ok(await EnforceClient.connect({ ...config, fetch: async () => Response.json(identity()) }) instanceof EnforceClient);
 });
 
-test('connect rejects redirects, malformed or expired identity and oversized responses', async () => {
-  for (const response of [
-    new Response(null, { status: 302, headers: { Location: 'https://example.com' } }),
-    Response.json({ ...identity(), organisationId: 'not-a-uuid' }),
-    Response.json({ ...identity(), expiresAt: '2000-01-01T00:00:00Z' }),
-    new Response(JSON.stringify(identity()) + '{}'),
-    new Response('x'.repeat(512 * 1024 + 1)),
-  ]) await assert.rejects(ObserveClient.connect({ ...config, fetch: async () => response }));
-});
-
-test('connect does not send credentials to a non-loopback or path-bearing address', async () => {
-  let requests = 0;
-  for (const sidecarUrl of ['https://example.com', 'http://127.0.0.1:7078/other']) {
-    await assert.rejects(ObserveClient.connect({ ...config, sidecarUrl,
-      fetch: async () => { requests++; return Response.json(identity()); } }));
+test('Sidecar connection rejects untrusted locations and identities', async () => {
+  {
+    // connect rejects redirects, malformed or expired identity and oversized responses.
+    for (const response of [
+      new Response(null, { status: 302, headers: { Location: 'https://example.com' } }),
+      Response.json({ ...identity(), organisationId: 'not-a-uuid' }),
+      Response.json({ ...identity(), expiresAt: '2000-01-01T00:00:00Z' }),
+      new Response(JSON.stringify(identity()) + '{}'),
+      new Response('x'.repeat(512 * 1024 + 1)),
+    ]) await assert.rejects(ObserveClient.connect({ ...config, fetch: async () => response }));
   }
-  assert.equal(requests, 0);
+
+  {
+    // connect does not send credentials to a non-loopback or path-bearing address.
+    let requests = 0;
+    for (const sidecarUrl of ['https://example.com', 'http://127.0.0.1:7078/other']) {
+      await assert.rejects(ObserveClient.connect({ ...config, sidecarUrl,
+        fetch: async () => { requests++; return Response.json(identity()); } }));
+    }
+    assert.equal(requests, 0);
+  }
 });
