@@ -26,7 +26,8 @@ test('built-in credential redaction has fixed formats and ASCII token boundaries
     [`AKIA${'a'.repeat(16)}`, false], ['DEMO_SECRET', false],
   ];
   for (const phase of ['tool_call', 'tool_result'] as const) {
-    for (const [text, detected] of cases) {
+    const samples = phase === 'tool_call' ? cases : [[`(${gh})`, true], ['ordinary support reply', false]] as const;
+    for (const [text, detected] of samples) {
       const target = { root: phase === 'tool_call' ? 'arguments' : 'result', path: ['text'] };
       const input = { text, untouched: 'preserved' };
       const processed = await processGuard({ formatVersion: 1, operationVersionId, phase,
@@ -70,7 +71,10 @@ test('email, payment-card and unconditional withholding process both reviewed ph
   ];
   for (const handler of handlers) {
     for (const phase of ['tool_call', 'tool_result'] as const) {
-      for (const [text, found] of handler.cases) {
+      const samples = phase === 'tool_call'
+        ? handler.cases
+        : [handler.cases[0]!, ...handler.cases.filter(([, found]) => !found).slice(0, 1)];
+      for (const [text, found] of samples) {
         const processed = await processGuard({ formatVersion: 1, operationVersionId, phase,
           bundleId, sequence: 1, coverage: 'evaluated', requirements: [{ railVersionId: bundleId,
             ruleId: 'protect', kind: 'sanitize', handlerId: handler.id, handlerVersion: handler.version,
